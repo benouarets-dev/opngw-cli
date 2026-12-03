@@ -46,6 +46,7 @@ pub mod credential_helper;
 mod deploy;
 mod device;
 mod env;
+mod environments;
 mod login;
 mod logs;
 pub mod node;
@@ -214,6 +215,17 @@ enum Command {
         #[arg(long, default_value_t = 200)]
         tail: u32,
         /// One JSON object per line.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Environments and pull request previews of the linked application, with branch, newest
+    /// deployment and address (opngw ADR-0100).
+    #[command(visible_alias = "envs")]
+    Environments {
+        /// Application name or id instead of the link.
+        #[arg(long)]
+        app: Option<String>,
+        /// The API's answer as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -591,6 +603,7 @@ where
         project @ (Command::Link { .. }
         | Command::Deploy { .. }
         | Command::Logs { .. }
+        | Command::Environments { .. }
         | Command::Env(_)) => {
             // Locked only on a terminal: `env add` reads a piped value from standard input.
             let stdin = std::io::stdin();
@@ -704,6 +717,10 @@ async fn run_project(
                 json,
             };
             logs::logs(&target, &request, out).await
+        }
+        Command::Environments { app, json } => {
+            let target = project::target(options, dir, cwd, app.as_deref()).await?;
+            environments::list(&target, json, out).await
         }
         Command::Env(command) => {
             let scope = match &command {
