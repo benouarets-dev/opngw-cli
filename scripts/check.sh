@@ -32,12 +32,18 @@ cargo clippy --all-targets --locked -- -D warnings
 step "Rust: tests"
 cargo test --locked
 
+# opngw serves a vendored copy at <console>/cli/install (crates/opngw-control/assets/cli-install.sh);
+# copy install.sh there after every change, opngw's tests fail on drift.
 if [ -f install.sh ]; then
   step "install.sh: ShellCheck"
   if command -v shellcheck >/dev/null 2>&1; then
     shellcheck install.sh scripts/*.sh
   else
     echo "skipped: shellcheck not installed (brew install shellcheck)"
+  fi
+  VENDORED="${OPNGW_DIR:-$ROOT/../opngw}/crates/opngw-control/assets/cli-install.sh"
+  if [ -f "$VENDORED" ] && ! cmp -s install.sh "$VENDORED"; then
+    echo "note: $VENDORED differs from install.sh; copy it there and commit in opngw"
   fi
 fi
 

@@ -9,22 +9,27 @@ The tool is released on its own; it talks to any opngw installation over the man
 
 ## Install
 
-**Homebrew** (macOS, Linux):
-
-```sh
-brew install benouarets-dev/tap/opngw
-```
-
 **Install script** (macOS, Linux; checks the SHA-256 of the download):
 
 ```sh
-curl -fsSL https://opngw.com/install | sh
+curl -fsSL https://<your-console>/cli/install | sh
+```
+
+Every opngw installation serves the script at `/cli/install` of its console, with that console
+filled in: the installer remembers it in `~/.config/opngw/config.json` (only when there is no
+configuration yet), so `opngw login` needs no `--server` afterwards. Without an installation at
+hand, use the generic copy (then `opngw login --server https://<your-console>`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw-cli/main/install.sh | sh
 ```
 
 It installs to `/usr/local/bin` when that is writable, else to `~/.local/bin`, and links
 `docker-credential-opngw` to `opngw`. `OPNGW_VERSION=0.1.12` installs a given release,
-`OPNGW_INSTALL_DIR=…` another directory. You can read it first:
-`curl -fsSLO https://opngw.com/install && less install && sh install`.
+`OPNGW_INSTALL_DIR=…` another directory, `OPNGW_SERVER=https://…` remembers another console.
+You can read it first: `curl -fsSL -o install.sh https://<your-console>/cli/install && less install.sh && sh install.sh`.
+
+A Homebrew formula is coming later.
 
 **Cargo** (from source):
 
@@ -133,8 +138,11 @@ do not update the formula.
 
 `scripts/publish.sh` is the local fallback (same archives and formula, from this machine).
 
-`install.sh` is served at `https://opngw.com/install` (a copy or redirect to
-`https://raw.githubusercontent.com/benouarets-dev/opngw-cli/main/install.sh`).
+`install.sh` is vendored by opngw as `crates/opngw-control/assets/cli-install.sh` and served by
+every installation at `<console>/cli/install`, which replaces the single line `DEFAULT_SERVER=''`
+with the console's shell-quoted origin. After changing `install.sh`, copy it there; opngw's tests
+compare both files (with this checkout next to opngw) and fail on drift. The generic copy is
+`https://raw.githubusercontent.com/benouarets-dev/opngw-cli/main/install.sh`.
 
 ## License
 

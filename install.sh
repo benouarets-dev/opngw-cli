@@ -1,7 +1,13 @@
 #!/bin/sh
 # Installs the opngw command line tool (https://github.com/benouarets-dev/opngw-cli).
 #
-#   curl -fsSL https://opngw.com/install | sh
+#   curl -fsSL https://<console>/cli/install | sh
+#   curl -fsSL https://raw.githubusercontent.com/benouarets-dev/opngw-cli/main/install.sh | sh
+#
+# Every opngw installation serves this script at <console>/cli/install with DEFAULT_SERVER filled in;
+# the installer then remembers that console in the CLI's config.json (when there is none yet), so
+# `opngw login` needs no --server. opngw vendors a copy (crates/opngw-control/assets/cli-install.sh
+# in benouarets-dev/opngw): copy this file there after every change; its tests fail on drift.
 #
 # Downloads the archive for this system from a GitHub release, checks its SHA-256 against the
 # release's checksums.txt, installs `opngw` and links `docker-credential-opngw` to it.
@@ -10,9 +16,14 @@
 #   OPNGW_VERSION       release to install, e.g. 0.1.12 (default: the latest release)
 #   OPNGW_INSTALL_DIR   target directory (default: /usr/local/bin if writable, else ~/.local/bin)
 #   OPNGW_RELEASES_URL  base of the releases (default: https://github.com/benouarets-dev/opngw-cli/releases)
+#   OPNGW_SERVER        console to remember for `opngw login` (default: DEFAULT_SERVER below)
 #
 # Windows: see the README (PowerShell).
 set -eu
+
+# The console that serves this script; an opngw installation replaces this exact line with its
+# shell-quoted origin. Empty: no console is remembered.
+DEFAULT_SERVER=''
 
 RELEASES="${OPNGW_RELEASES_URL:-https://github.com/benouarets-dev/opngw-cli/releases}"
 # Only HTTPS, also across redirects; another scheme only when OPNGW_RELEASES_URL names one (mirrors, tests).
@@ -105,6 +116,37 @@ install_dir() {
   fi
 }
 
+# The CLI's configuration directory (as `opngw` finds it).
+config_dir() {
+  if [ -n "${OPNGW_CONFIG_DIR:-}" ]; then
+    printf '%s\n' "$OPNGW_CONFIG_DIR"
+  elif [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    printf '%s\n' "$XDG_CONFIG_HOME/opngw"
+  elif [ -n "${HOME:-}" ]; then
+    printf '%s\n' "$HOME/.config/opngw"
+  fi
+}
+
+# Remembers the console $1 for `opngw login` when the CLI has no configuration yet (an existing
+# one is never touched). Succeeds only when it wrote the file.
+remember_server() {
+  # Only a plain http(s) URL, so it needs no escaping inside the JSON string.
+  case "$1" in
+    https://* | http://*) ;;
+    *) return 1 ;;
+  esac
+  case "$1" in
+    *[!]A-Za-z0-9.:/_~%+@[-]*) return 1 ;;
+  esac
+  dir="$(config_dir)"
+  [ -n "$dir" ] || return 1
+  [ ! -e "$dir/config.json" ] || return 1
+  (
+    umask 077
+    mkdir -p "$dir" && printf '{\n  "server": "%s"\n}\n' "$1" >"$dir/config.json"
+  ) 2>/dev/null || return 1
+}
+
 main() {
   need uname
   need tar
@@ -154,7 +196,16 @@ main() {
       ;;
   esac
   say ""
-  say "Next: opngw login --server https://console.example.com"
+  server="${OPNGW_SERVER:-$DEFAULT_SERVER}"
+  server="${server%/}"
+  if [ -z "$server" ]; then
+    say "Next: opngw login --server https://console.example.com"
+  elif remember_server "$server"; then
+    say "Remembered $server in $(config_dir)/config.json"
+    say "Next: opngw login"
+  else
+    say "Next: opngw login --server $server"
+  fi
 }
 
 # Everything runs from main, so a partly downloaded script does nothing.
