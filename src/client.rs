@@ -22,6 +22,8 @@ use crate::Error;
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// Largest response accepted (an export carries the OpenAPI documents of all APIs).
 const MAX_RESPONSE: usize = 32 * 1024 * 1024;
+/// Time an object upload or download may take.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// A connection to the management API of one installation.
 pub struct Client {
@@ -147,6 +149,97 @@ impl Client {
             return Err(api_error(status, &bytes));
         }
         Ok(bytes)
+    }
+}
+
+impl Client {
+    /// Sends raw bytes (an object or a part of one) to `/api/v1{path}` and returns the answer.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the server cannot be reached or answers with an error.
+    pub async fn upload(
+        &self,
+        method: Method,
+        path: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<Bytes, Error> {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{}/api/v1{path}", self.base))
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header(header::ACCEPT, "application/json")
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::USER_AGENT, format!("opngw-cli/{}", crate::VERSION))
+            .body(Full::new(body))
+            .map_err(|e| Error::Usage(e.to_string()))?;
+        let exchange = async {
+            let response = self
+                .http
+                .request(request)
+                .await
+                .map_err(|e| Error::Http(format!("{}: {e}", self.base)))?;
+            let status = response.status();
+            let bytes = http_body_util::Limited::new(response.into_body(), MAX_RESPONSE)
+                .collect()
+                .await
+                .map_err(|e| Error::Http(e.to_string()))?
+                .to_bytes();
+            Ok::<_, Error>((status, bytes))
+        };
+        let (status, bytes) = tokio::time::timeout(TRANSFER_TIMEOUT, exchange)
+            .await
+            .map_err(|_| Error::Http(format!("{}: the transfer took too long", self.base)))??;
+        if !status.is_success() {
+            return Err(api_error(status, &bytes));
+        }
+        Ok(bytes)
+    }
+
+    /// Streams the answer of `GET /api/v1{path}` into `out`; returns the bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the server cannot be reached, answers with an error or `out` fails.
+    pub async fn download(&self, path: &str, out: &mut dyn std::io::Write) -> Result<u64, Error> {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(format!("{}/api/v1{path}", self.base))
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header(header::USER_AGENT, format!("opngw-cli/{}", crate::VERSION))
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| Error::Usage(e.to_string()))?;
+        let exchange = async {
+            let response = self
+                .http
+                .request(request)
+                .await
+                .map_err(|e| Error::Http(format!("{}: {e}", self.base)))?;
+            let status = response.status();
+            let mut body = response.into_body();
+            if !status.is_success() {
+                let bytes = http_body_util::Limited::new(body, MAX_RESPONSE)
+                    .collect()
+                    .await
+                    .map_err(|e| Error::Http(e.to_string()))?
+                    .to_bytes();
+                return Err(api_error(status, &bytes));
+            }
+            let mut written = 0u64;
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|e| Error::Http(e.to_string()))?;
+                if let Some(data) = frame.data_ref() {
+                    out.write_all(data)
+                        .map_err(|e| Error::Io("output".into(), e))?;
+                    written += data.len() as u64;
+                }
+            }
+            Ok(written)
+        };
+        tokio::time::timeout(TRANSFER_TIMEOUT, exchange)
+            .await
+            .map_err(|_| Error::Http(format!("{}: the transfer took too long", self.base)))?
     }
 }
 

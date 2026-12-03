@@ -33,6 +33,9 @@
 //! printf %s "$DATABASE_URL" | opngw app secret set shop production database-url
 //! opngw app deploy shop --environment production --image api=ghcr.io/acme/api@sha256:… --wait
 //! opngw registry login registry.example.com
+//! opngw storage ls media/photos/
+//! opngw storage cp photo.jpg s3://media/photos/
+//! opngw storage rm media/photos/photo.jpg
 //! ```
 
 mod app;
@@ -49,6 +52,7 @@ pub mod node;
 mod profile;
 mod project;
 mod registry;
+mod storage;
 #[cfg(test)]
 mod testing;
 
@@ -216,6 +220,31 @@ enum Command {
     /// Secrets and variables of the linked application, per environment.
     #[command(subcommand)]
     Env(EnvCommand),
+    /// Buckets of the object storage and their objects (opngw ADR-0105).
+    #[command(subcommand)]
+    Storage(StorageCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum StorageCommand {
+    /// List the buckets, or the objects and folders below `<bucket>[/<prefix>]`.
+    #[command(visible_alias = "list")]
+    Ls {
+        /// `<bucket>[/<prefix>]` or `s3://<bucket>[/<prefix>]`; none: the buckets.
+        path: Option<String>,
+        /// One JSON object per line.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copy a local file (`-`: standard input) to `s3://<bucket>/<key>`, or an object to a file
+    /// (`-`: standard output). Files larger than 8 MiB go up in parts.
+    Cp { from: String, to: String },
+    /// Remove an object.
+    #[command(visible_alias = "remove")]
+    Rm {
+        /// `<bucket>/<key>` or `s3://<bucket>/<key>`.
+        path: String,
+    },
 }
 
 /// Which application and environment `opngw env` acts on.
@@ -584,6 +613,17 @@ where
             return save(output.as_deref(), &lines, out);
         }
         Command::App(command) => return app::run(&client, &tenant, command, out).await,
+        Command::Storage(command) => {
+            return match command {
+                StorageCommand::Ls { path, json } => {
+                    storage::list(&client, &tenant, path.as_deref(), json, out).await
+                }
+                StorageCommand::Cp { from, to } => {
+                    storage::copy(&client, &tenant, (&from, &to), out).await
+                }
+                StorageCommand::Rm { path } => storage::remove(&client, &tenant, &path, out).await,
+            };
+        }
         _ => unreachable!("handled above"),
     };
     let path = format!("/tenants/{tenant}/config");

@@ -324,3 +324,61 @@ async fn errors_name_the_next_step() {
     assert!(parsed.is_err(), "--prod and --env exclude each other");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn storage_lists_copies_and_removes() {
+    let fake = Fake::start(|seen: &Seen| {
+        match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/me") => (200, me()),
+        ("GET", "/tenants/t1/storage/buckets/media/objects?prefix=docs%2F&limit=1000") => (
+            200,
+            json!({
+                "folders": ["docs/old/"],
+                "objects": [{ "key": "docs/a.txt", "size": 5, "etag": "e", "last_modified": "2026-12-03T10:00:00Z" }],
+                "next_token": null,
+            })
+            .to_string(),
+        ),
+        ("PUT", "/tenants/t1/storage/buckets/media/object?key=docs%2Fnote.txt") => (
+            201,
+            json!({ "key": "docs/note.txt", "etag": "e" }).to_string(),
+        ),
+        ("DELETE", "/tenants/t1/storage/buckets/media/object?key=docs%2Fa.txt") => {
+            (204, String::new())
+        }
+        _ => (404, json!({ "error": "not_found", "message": "not found" }).to_string()),
+    }
+    });
+    let dir = temp("storage");
+    let config = logged_in(&dir, &fake.url);
+    let file = dir.join("note.txt");
+    std::fs::write(&file, "hello").unwrap();
+
+    let (result, text) = opngw(&config, &dir, &["storage", "ls", "media/docs/"]).await;
+    result.unwrap();
+    assert!(
+        text.contains("docs/old/") && text.contains("docs/a.txt"),
+        "{text}"
+    );
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["storage", "cp", file.to_str().unwrap(), "s3://media/docs/"],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.contains("s3://media/docs/note.txt (5 bytes)"),
+        "{text}"
+    );
+    assert_eq!(
+        fake.body("PUT /tenants/t1/storage/buckets/media/object?key=docs%2Fnote.txt")
+            .as_deref(),
+        Some("hello")
+    );
+    let (result, text) = opngw(&config, &dir, &["storage", "rm", "s3://media/docs/a.txt"]).await;
+    result.unwrap();
+    assert!(text.contains("removed s3://media/docs/a.txt"), "{text}");
+    let (result, _) = opngw(&config, &dir, &["storage", "cp", "a", "b"]).await;
+    assert!(matches!(result, Err(Error::Usage(_))));
+}
