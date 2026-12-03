@@ -1,7 +1,7 @@
 # Release of the opngw command line tool: a tag v<version> builds `opngw` for macOS (arm64,
 # x86_64), Linux (arm64, x86_64; static musl) and Windows (x86_64), creates the GitHub release with
-# the archives, their .sha256 files and checksums.txt, and updates the Homebrew formula in
-# benouarets-dev/homebrew-tap. Quality gates stay local (scripts/check.sh before tagging); this
+# the archives, their .sha256 files and checksums.txt, and (once the repository variable
+# HOMEBREW_TAP is "true") updates the Homebrew formula in benouarets-dev/homebrew-tap. Quality gates stay local (scripts/check.sh before tagging); this
 # workflow only builds and publishes.
 #
 # Secret HOMEBREW_TAP_TOKEN: a fine-grained token with "Contents: read and write" on
@@ -158,7 +158,9 @@ jobs:
 
   homebrew:
     needs: [plan, release]
-    if: needs.plan.outputs.prerelease == 'false'
+    # Homebrew is deferred: the formula is only updated once the repository variable
+    # HOMEBREW_TAP is set to "true" (and the secret HOMEBREW_TAP_TOKEN exists).
+    if: needs.plan.outputs.prerelease == 'false' && vars.HOMEBREW_TAP == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
