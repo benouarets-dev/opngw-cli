@@ -1,0 +1,59 @@
+[package]
+name = "opngw-cli"
+description = "opngw command-line tool"
+version = "0.1.12"
+edition = "2024"
+rust-version = "1.100"
+license = "AGPL-3.0-only"
+repository = "https://github.com/benouarets-dev/opngw-cli"
+homepage = "https://opngw.com"
+publish = false
+
+[[bin]]
+name = "opngw"
+path = "src/main.rs"
+
+[dependencies]
+# Manifest parsing and audit verification of opngw. A git tag like opngw-agent; to build against an
+# unreleased local checkout see "Developing against a local opngw" in README.md.
+opngw-core = { git = "https://github.com/benouarets-dev/opngw", tag = "v0.1.12" }
+clap = { version = "4", features = ["derive", "env"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http1", "http2", "tls12", "webpki-tokio"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "service", "client-legacy", "http1", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "2.1.1", default-features = false, features = ["serialize", "deserialize"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "time", "sync"] }
+url = "2"
+webpki-roots = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.dev]
+# Keep file:line backtraces while cutting target/ disk usage and lowering linker RAM.
+debug = "line-tables-only"
+# Avoid unbounded incremental cache growth across dev and test runs.
+incremental = false
+
+[profile.dev.package."*"]
+# Third-party dependencies do not need debug info in dev or test builds.
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

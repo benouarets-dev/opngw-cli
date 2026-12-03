@@ -1,0 +1,141 @@
+# opngw CLI
+
+`opngw` is the command line tool of [opngw](https://github.com/benouarets-dev/opngw): sign in
+through the browser, choose a tenant, link a directory to an application, deploy it, read its logs
+and variables, and push images to the organization's registry. People never type a password, API
+key or token; management tokens are only for pipelines.
+
+The tool is released on its own; it talks to any opngw installation over the management API.
+
+## Install
+
+**Homebrew** (macOS, Linux):
+
+```sh
+brew install benouarets-dev/tap/opngw
+```
+
+**Install script** (macOS, Linux; checks the SHA-256 of the download):
+
+```sh
+curl -fsSL https://opngw.com/install | sh
+```
+
+It installs to `/usr/local/bin` when that is writable, else to `~/.local/bin`, and links
+`docker-credential-opngw` to `opngw`. `OPNGW_VERSION=0.1.12` installs a given release,
+`OPNGW_INSTALL_DIR=…` another directory. You can read it first:
+`curl -fsSLO https://opngw.com/install && less install && sh install`.
+
+**Cargo** (from source):
+
+```sh
+cargo install --locked --git https://github.com/benouarets-dev/opngw-cli
+```
+
+**Release archives:** every [release](https://github.com/benouarets-dev/opngw-cli/releases) has
+`opngw-<version>-<target>.tar.gz` for `aarch64-apple-darwin`, `x86_64-apple-darwin`,
+`aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl` (static) and a `.zip` for
+`x86_64-pc-windows-msvc`, each with a `.sha256` file, plus `checksums.txt`.
+
+### Windows
+
+In PowerShell:
+
+```powershell
+$v = "0.1.12"
+$dir = "$env:LOCALAPPDATA\Programs\opngw"
+Invoke-WebRequest "https://github.com/benouarets-dev/opngw-cli/releases/download/v$v/opngw-$v-x86_64-pc-windows-msvc.zip" -OutFile "$env:TEMP\opngw.zip"
+(Get-FileHash "$env:TEMP\opngw.zip" -Algorithm SHA256).Hash   # compare with checksums.txt of the release
+Expand-Archive "$env:TEMP\opngw.zip" -DestinationPath $dir -Force
+[Environment]::SetEnvironmentVariable("Path", "$([Environment]::GetEnvironmentVariable('Path','User'));$dir", "User")
+```
+
+`opngw registry setup` places a copy named `docker-credential-opngw.exe` next to it.
+
+## Quick start
+
+```sh
+opngw login --server https://console.example.com   # confirm the code in the browser
+opngw whoami
+opngw switch --tenant acme/staging
+
+cd my-app
+opngw link                                          # bind this directory to an application
+opngw env ls
+printf %s "$VALUE" | opngw env add smtp-password -e production
+opngw env pull                                      # variables into .env.local
+opngw deploy --prod --wait                          # stores a changed opngw.yaml first
+opngw logs --follow --since 1h
+
+opngw registry setup registry.example.com           # docker push signs in through the browser
+docker push registry.example.com/acme/shop/api:1.4
+```
+
+`opngw --help` and `opngw <command> --help` list every command and option. The guide is
+[docs/guides/cli.md](https://github.com/benouarets-dev/opngw/blob/main/docs/guides/cli.md) of
+opngw; the background is ADR-0089.
+
+## In pipelines (CI/CD)
+
+Pipelines use a management token (console: Settings › API tokens, with the scopes the job needs);
+it wins over a stored login:
+
+```sh
+export OPNGW_URL=https://console.example.com
+export OPNGW_TOKEN=opngw_pat_…
+opngw config apply -f opngw.yaml --deploy
+opngw deploy --app shop --prod --wait
+opngw audit export -o audit.jsonl
+```
+
+## Development
+
+```sh
+scripts/check.sh   # fmt, Clippy, tests, ShellCheck of install.sh, cleanup
+```
+
+`tests/skills.rs` parses every `opngw …` command shown in the agent skills
+([opngw-skills](https://github.com/benouarets-dev/opngw-skills)) against the command tree;
+`scripts/check.sh` expects a checkout next to this one (or `OPNGW_SKILLS_DIR`;
+`OPNGW_SKIP_SKILLS=1` skips it).
+
+### The opngw-core dependency
+
+Manifest validation (`opngw app validate`, `opngw deploy`) and audit verification come from the
+`opngw-core` crate of opngw, a git dependency on a release tag (like opngw-agent). After an opngw
+release that changes the manifest, raise the tag in `Cargo.toml` and run `cargo update -p opngw-core`.
+
+To build against an unreleased local checkout of opngw (next to this one), override it for one
+command without changing `Cargo.toml` or `Cargo.lock` in the commit:
+
+```sh
+cargo --config 'patch."https://github.com/benouarets-dev/opngw".opngw-core.path="../opngw/crates/opngw-core"' test
+```
+
+(This rewrites `Cargo.lock` locally; `git checkout Cargo.lock` afterwards.)
+
+### End-to-end tests
+
+opngw's control plane drives the built binary in its tests (`OPNGW_CLI`, see opngw's
+`scripts/check.sh`), so a change of the API that breaks this tool fails there.
+
+## Release
+
+1. Raise `version` in `Cargo.toml`, run `scripts/check.sh`, commit.
+2. Tag and push: `git tag -a v<version> -m "opngw-cli <version>" && git push origin main v<version>`.
+
+`.github/workflows/release.yml` then builds the five targets, creates the GitHub release with the
+archives, `.sha256` files and `checksums.txt`, and writes `Formula/opngw.rb` (from
+`packaging/homebrew/opngw.rb`) to [benouarets-dev/homebrew-tap](https://github.com/benouarets-dev/homebrew-tap).
+That last step needs the repository secret **`HOMEBREW_TAP_TOKEN`**: a fine-grained token with
+*Contents: read and write* on `benouarets-dev/homebrew-tap` only. Prereleases (`v1.2.3-beta.1`)
+do not update the formula.
+
+`scripts/publish.sh` is the local fallback (same archives and formula, from this machine).
+
+`install.sh` is served at `https://opngw.com/install` (a copy or redirect to
+`https://raw.githubusercontent.com/benouarets-dev/opngw-cli/main/install.sh`).
+
+## License
+
+[AGPL-3.0-only](LICENSE).

@@ -1,0 +1,5 @@
+/target/
+/dist/
+# Session notes, local only.
+HANDOFF.md
+.DS_Store
