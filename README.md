@@ -12,7 +12,8 @@ The tool is released on its own; it talks to any opngw installation over the man
 **Install script** (macOS, Linux; checks the SHA-256 of the download):
 
 ```sh
-curl -fsSL https://<your-console>/cli/install | sh
+curl -fsSL https://opngw.com/cli/install | sh      # the managed service at opngw.com
+curl -fsSL https://<your-console>/cli/install | sh # a self-hosted installation
 ```
 
 Every opngw installation serves the script at `/cli/install` of its console, with that console
@@ -60,7 +61,8 @@ Expand-Archive "$env:TEMP\opngw.zip" -DestinationPath $dir -Force
 ## Quick start
 
 ```sh
-opngw login --server https://console.example.com   # confirm the code in the browser
+opngw login          # confirm the code in the browser (managed service at opngw.com;
+                     # self-hosted: opngw login --server https://console.example.com)
 opngw whoami
 opngw switch --tenant acme/staging
 

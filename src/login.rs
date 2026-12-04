@@ -175,8 +175,8 @@ pub(crate) async fn connect(options: &Options, dir: &Path) -> Result<Connection,
     }
     let (Some(server), Some(token)) = (&profile.server, &profile.token) else {
         return Err(Error::Usage(
-            "not logged in: run `opngw login --server <console address>` (pipelines set \
-             OPNGW_URL and OPNGW_TOKEN)"
+            "not logged in: run `opngw login` (self-hosted: `opngw login --server <console \
+             address>`; pipelines set OPNGW_URL and OPNGW_TOKEN)"
                 .into(),
         ));
     };
@@ -210,6 +210,9 @@ pub(crate) async fn connect(options: &Options, dir: &Path) -> Result<Connection,
     })
 }
 
+/// The console of the managed service at opngw.com, used when no server is given or remembered.
+pub(crate) const MANAGED_SERVER: &str = "https://console.opngw.com";
+
 /// `opngw login`: the device flow against the management API; stores the server, the login token
 /// and a default tenant.
 pub(crate) async fn login(
@@ -224,11 +227,7 @@ pub(crate) async fn login(
         .map(str::to_owned)
         .or_else(|| options.url.clone())
         .or_else(|| profile.server.clone())
-        .ok_or_else(|| {
-            Error::Usage(
-                "pass --server with the console's address, e.g. https://console.example.com".into(),
-            )
-        })?;
+        .unwrap_or_else(|| MANAGED_SERVER.to_owned());
     let server = server_url(&server)?;
     let ca_file = options.ca_file.as_deref();
     let tokens = device::login(

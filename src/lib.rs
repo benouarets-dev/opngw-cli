@@ -3,7 +3,8 @@
 //! over the stored login.
 //!
 //! ```text
-//! opngw login --server https://console.example.com
+//! opngw login                                  # the managed service at opngw.com
+//! opngw login --server https://console.example.com   # a self-hosted installation
 //! opngw whoami
 //! opngw switch --tenant acme/staging
 //! opngw registry setup registry.example.com     # docker push signs in through the browser
@@ -129,7 +130,9 @@ struct Cli {
 enum Command {
     /// Sign in through the browser: confirm a code in the console; the login is remembered.
     Login {
-        /// Address of the console, e.g. `https://console.example.com` (remembered).
+        /// Address of the console (remembered); default: the managed service,
+        /// `https://console.opngw.com`. Self-hosted installations pass their console, e.g.
+        /// `https://console.example.com`.
         #[arg(long)]
         server: Option<String>,
         /// Only print the address to open.
