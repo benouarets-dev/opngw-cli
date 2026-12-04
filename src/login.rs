@@ -211,7 +211,7 @@ pub(crate) async fn connect(options: &Options, dir: &Path) -> Result<Connection,
 }
 
 /// The console of the managed service at opngw.com, used when no server is given or remembered.
-pub(crate) const MANAGED_SERVER: &str = "https://console.opngw.com";
+pub(crate) const MANAGED_SERVER: &str = "https://app.opngw.com";
 
 /// `opngw login`: the device flow against the management API; stores the server, the login token
 /// and a default tenant.

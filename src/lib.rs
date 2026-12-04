@@ -131,7 +131,7 @@ enum Command {
     /// Sign in through the browser: confirm a code in the console; the login is remembered.
     Login {
         /// Address of the console (remembered); default: the managed service,
-        /// `https://console.opngw.com`. Self-hosted installations pass their console, e.g.
+        /// `https://app.opngw.com`. Self-hosted installations pass their console, e.g.
         /// `https://console.example.com`.
         #[arg(long)]
         server: Option<String>,
