@@ -279,15 +279,22 @@ pub(crate) fn http_client(
     Ok(HttpClient::builder(TokioExecutor::new()).build(connector))
 }
 
-/// The message of an error answer (`{"error": …, "message": …}`).
+/// The message of an error answer (`{"error": …, "message": …}`); a refused Wrangler
+/// configuration (`422 wrangler_unsupported`, opngw ADR-0122) keeps its diagnostics.
 fn api_error(status: StatusCode, body: &[u8]) -> Error {
     #[derive(serde::Deserialize)]
     struct ErrorBody {
+        #[serde(default)]
+        error: String,
         message: String,
+        #[serde(default)]
+        diagnostics: Vec<crate::wrangler::Diagnostic>,
     }
-    let message = serde_json::from_slice::<ErrorBody>(body).map_or_else(
-        |_| String::from_utf8_lossy(body).trim().to_owned(),
-        |b| b.message,
-    );
-    Error::Api(status, message)
+    match serde_json::from_slice::<ErrorBody>(body) {
+        Ok(b) if b.error == "wrangler_unsupported" && !b.diagnostics.is_empty() => {
+            Error::Wrangler(b.diagnostics)
+        }
+        Ok(b) => Error::Api(status, b.message),
+        Err(_) => Error::Api(status, String::from_utf8_lossy(body).trim().to_owned()),
+    }
 }

@@ -302,11 +302,46 @@ impl Prompt<'_> {
     }
 }
 
-/// The name in `dir/opngw.yaml`, if the file is there and valid.
-fn manifest_name(dir: &Path) -> Option<(String, String)> {
-    let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
-    let manifest = opngw_core::manifest::parse(&text).ok()?;
-    Some((manifest.name, text))
+/// The manifest of a directory: its name, its text and the file it comes from.
+#[derive(Debug, Clone)]
+struct Local {
+    name: String,
+    manifest: String,
+    /// `opngw.yaml`, or the Wrangler file it was translated from.
+    origin: String,
+}
+
+/// The manifest of `dir`: `opngw.yaml` if it is there and valid, else the translation of its
+/// Wrangler file (opngw ADR-0122), whose diagnostics are shown; a translation with errors fails.
+async fn local_manifest(
+    client: &Client,
+    tenant: &str,
+    dir: &Path,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<Option<Local>, Error> {
+    if let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST)) {
+        return Ok(opngw_core::manifest::parse(&text).ok().map(|m| Local {
+            name: m.name,
+            manifest: text,
+            origin: MANIFEST.to_owned(),
+        }));
+    }
+    let Some(t) = crate::wrangler::translate(client, tenant, dir, None).await? else {
+        return Ok(None);
+    };
+    if !json {
+        write(out, &crate::wrangler::report(&t))?;
+    }
+    let Some(manifest) = t.manifest.clone().filter(|_| t.ok) else {
+        return Err(crate::wrangler::refused(&t, "nothing was linked"));
+    };
+    let name = crate::wrangler::name(&manifest)?;
+    Ok(Some(Local {
+        name,
+        manifest,
+        origin: t.source.unwrap_or_else(|| "wrangler.jsonc".into()),
+    }))
 }
 
 /// What `opngw link` decided.
@@ -326,7 +361,7 @@ pub(crate) async fn link(
 ) -> Result<(), Error> {
     let connection = login::connect(options, dir).await?;
     let (client, tenant) = (&connection.client, connection.tenant.as_str());
-    let local = manifest_name(cwd);
+    let local = local_manifest(client, tenant, cwd, json, out).await?;
     let choice = if let Some(app) = app {
         Choice::Existing(resolve(client, tenant, app).await?)
     } else {
@@ -339,6 +374,7 @@ pub(crate) async fn link(
             .await?;
         choose(&page.applications, local.as_ref(), yes, prompt, out)?
     };
+    let origin = local.as_ref().map_or(MANIFEST, |l| l.origin.as_str());
     let (found, created) = match choice {
         Choice::Existing(found) => (found, false),
         Choice::Create(manifest) => {
@@ -375,11 +411,7 @@ pub(crate) async fn link(
     }
     let mut text = String::new();
     if created {
-        let _ = writeln!(
-            text,
-            "Created application {} from ./{MANIFEST}.",
-            found.name
-        );
+        let _ = writeln!(text, "Created application {} from ./{origin}.", found.name);
     }
     let _ = writeln!(text, "Linked {} to {}.", cwd.display(), found.name);
     if ignored {
@@ -389,32 +421,32 @@ pub(crate) async fn link(
     write(out, &text)
 }
 
-/// Picks the application to link: the one named in `./opngw.yaml`, else from a list, else a new
-/// one from `./opngw.yaml`.
+/// Picks the application to link: the one named in the local manifest, else from a list, else a
+/// new one from the local manifest.
 fn choose(
     applications: &[Application],
-    local: Option<&(String, String)>,
+    local: Option<&Local>,
     yes: bool,
     prompt: &mut Prompt<'_>,
     out: &mut dyn Write,
 ) -> Result<Choice, Error> {
-    if let Some((name, _)) = local
-        && let Some(found) = applications.iter().find(|a| a.name == *name)
+    if let Some(l) = local
+        && let Some(found) = applications.iter().find(|a| a.name == l.name)
     {
         if yes
             || !prompt.interactive()
-            || prompt.confirm(&format!("Link to application {name}?"), true, out)?
+            || prompt.confirm(&format!("Link to application {}?", l.name), true, out)?
         {
             return Ok(Choice::Existing(found.clone()));
         }
-    } else if let Some((name, manifest)) = local {
+    } else if let Some(l) = local {
         if yes {
-            return Ok(Choice::Create(manifest.clone()));
+            return Ok(Choice::Create(l.manifest.clone()));
         }
         if !prompt.interactive() {
             return Err(Error::Usage(format!(
-                "no application {name:?} yet: pass --yes to create it from ./{MANIFEST}, or \
-                 --app <name>"
+                "no application {:?} yet: pass --yes to create it from ./{}, or --app <name>",
+                l.name, l.origin
             )));
         }
     }
@@ -423,7 +455,7 @@ fn choose(
             "pass --app <name> (no terminal to choose on)".into(),
         ));
     }
-    let create = local.filter(|(name, _)| !applications.iter().any(|a| a.name == *name));
+    let create = local.filter(|l| !applications.iter().any(|a| a.name == l.name));
     if applications.is_empty() && create.is_none() {
         return Err(Error::Usage(format!(
             "the tenant has no applications yet: write ./{MANIFEST} (check it with `opngw app \
@@ -434,8 +466,8 @@ fn choose(
     for (n, a) in applications.iter().enumerate() {
         let _ = writeln!(text, "{:>3}) {}", n + 1, a.name);
     }
-    if let Some((name, _)) = create {
-        let _ = writeln!(text, "  c) create {name} from ./{MANIFEST}");
+    if let Some(l) = create {
+        let _ = writeln!(text, "  c) create {} from ./{}", l.name, l.origin);
     }
     write(out, &text)?;
     let question = if create.is_some() {
@@ -444,10 +476,10 @@ fn choose(
         "Application number: "
     };
     let answer = prompt.ask(question, out)?;
-    if let Some((_, manifest)) = create
+    if let Some(l) = create
         && matches!(answer.as_str(), "c" | "C")
     {
-        return Ok(Choice::Create(manifest.clone()));
+        return Ok(Choice::Create(l.manifest.clone()));
     }
     let n: usize = answer
         .parse()
@@ -564,7 +596,11 @@ mod tests {
 
     #[test]
     fn the_manifest_decides_without_a_terminal() {
-        let local = ("shop".to_owned(), "name: shop".to_owned());
+        let local = Local {
+            name: "shop".to_owned(),
+            manifest: "name: shop".to_owned(),
+            origin: MANIFEST.to_owned(),
+        };
         let mut none = Prompt { input: None };
         let mut out = Vec::new();
         let apps = vec![app("blog"), app("shop")];
@@ -582,7 +618,11 @@ mod tests {
 
     #[test]
     fn a_terminal_chooses_from_the_list() {
-        let local = ("shop".to_owned(), "name: shop".to_owned());
+        let local = Local {
+            name: "shop".to_owned(),
+            manifest: "name: shop".to_owned(),
+            origin: MANIFEST.to_owned(),
+        };
         let mut out = Vec::new();
         let mut input: &[u8] = b"2\n";
         let mut prompt = Prompt {

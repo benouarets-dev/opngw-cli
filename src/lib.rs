@@ -18,6 +18,7 @@
 //! opngw env add SMTP_PASSWORD --env production   # value from stdin or a hidden prompt
 //! opngw env pull                                 # variables into .env.local
 //! opngw deploy --prod --wait                     # pushes a changed opngw.yaml first
+//! opngw translate                                # opngw.yaml of a Workers project (wrangler.jsonc)
 //! opngw logs --follow --since 1h
 //! opngw logs --build
 //! opngw unlink
@@ -57,6 +58,7 @@ mod registry;
 mod storage;
 #[cfg(test)]
 mod testing;
+pub mod wrangler;
 
 /// Version of the command line tool; released on its own (benouarets-dev/opngw-cli).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -96,6 +98,10 @@ pub enum Error {
     /// An audit export does not verify.
     #[error("{0}")]
     Invalid(String),
+    /// A deployment refused the Wrangler configuration (`422 wrangler_unsupported`, opngw
+    /// ADR-0122): its error diagnostics.
+    #[error("{}", wrangler::rejection(.0))]
+    Wrangler(Vec<wrangler::Diagnostic>),
 }
 
 #[derive(Debug, Parser)]
@@ -119,7 +125,8 @@ struct Cli {
     /// Directory of opngw's own configuration (default `~/.config/opngw`).
     #[arg(long, env = "OPNGW_CONFIG_DIR", global = true, hide = true)]
     config_dir: Option<PathBuf>,
-    /// Directory to act on instead of the current one (`link`, `deploy`, `logs`, `env`).
+    /// Directory to act on instead of the current one (`link`, `deploy`, `translate`, `logs`,
+    /// `env`).
     #[arg(long, global = true)]
     cwd: Option<PathBuf>,
     #[command(subcommand)]
@@ -160,10 +167,12 @@ enum Command {
     /// Bind this directory to an application (`.opngw/project.json`); `deploy`, `logs` and `env`
     /// then act on it.
     Link {
-        /// Application name or id; else the one named in `./opngw.yaml`, or chosen from a list.
+        /// Application name or id; else the one named in `./opngw.yaml` (or the Wrangler file's
+        /// translation), or chosen from a list.
         #[arg(long)]
         app: Option<String>,
-        /// Do not ask: link the application of `./opngw.yaml`, creating it if needed.
+        /// Do not ask: link the application of `./opngw.yaml` (or the Wrangler file), creating it
+        /// if needed.
         #[arg(long, short)]
         yes: bool,
         /// Print the link as JSON.
@@ -172,7 +181,8 @@ enum Command {
     },
     /// Remove the link of this directory.
     Unlink,
-    /// Deploy the linked application; a changed `./opngw.yaml` is stored first.
+    /// Deploy the linked application; a changed `./opngw.yaml` is stored first. A Workers
+    /// project without `opngw.yaml` is translated from its Wrangler file (nothing is written).
     Deploy {
         /// Application name or id instead of the link.
         #[arg(long)]
@@ -190,6 +200,24 @@ enum Command {
         #[arg(long)]
         wait: bool,
         /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the `opngw.yaml` a Workers project (`wrangler.jsonc`, `wrangler.json` or
+    /// `wrangler.toml`, no `opngw.yaml`) deploys with, and what of it opngw cannot run. A dry
+    /// run: `deploy` translates by itself, nothing is written without `--write`.
+    Translate {
+        /// Host of the Worker when the configuration has no `routes` (stands in for
+        /// `workers.dev`).
+        #[arg(long)]
+        host: Option<String>,
+        /// Write the result to `./opngw.yaml`; from then on it wins over the Wrangler file.
+        #[arg(long)]
+        write: bool,
+        /// Replace an existing `./opngw.yaml` with `--write`.
+        #[arg(long, requires = "write")]
+        force: bool,
+        /// Print the API's answer (manifest, Dockerfiles, diagnostics) as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -575,10 +603,8 @@ where
     if let Command::App(AppCommand::Validate { file }) = &cli.command {
         return validate_manifest(file, out);
     }
-    let cwd = match cli.cwd {
-        Some(cwd) => cwd,
-        None => std::env::current_dir().map_err(|e| Error::Io("current directory".into(), e))?,
-    };
+    let cwd = cli.cwd.map_or_else(std::env::current_dir, Ok);
+    let cwd = cwd.map_err(|e| Error::Io("current directory".into(), e))?;
     if let Command::Unlink = &cli.command {
         return project::unlink(&cwd, out);
     }
@@ -605,6 +631,7 @@ where
         Command::Registry(command) => return run_registry(command, &options, &dir, out).await,
         project @ (Command::Link { .. }
         | Command::Deploy { .. }
+        | Command::Translate { .. }
         | Command::Logs { .. }
         | Command::Environments { .. }
         | Command::Env(_)) => {
@@ -669,7 +696,7 @@ where
     Ok(())
 }
 
-/// `link`, `deploy`, `logs` and `env`: commands on one application.
+/// `link`, `deploy`, `translate`, `logs` and `env`: commands on one application (directory).
 async fn run_project(
     command: Command,
     options: &login::Options,
@@ -698,6 +725,20 @@ async fn run_project(
                 json,
             };
             deploy::deploy(target, &request, out).await
+        }
+        Command::Translate {
+            host,
+            write,
+            force,
+            json,
+        } => {
+            let request = wrangler::Request {
+                host: host.as_deref(),
+                write,
+                force,
+                json,
+            };
+            wrangler::run(options, dir, cwd, &request, out).await
         }
         Command::Logs {
             app,

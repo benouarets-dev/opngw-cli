@@ -74,6 +74,10 @@ opngw env pull                                      # variables into .env.local
 opngw deploy --prod --wait                          # stores a changed opngw.yaml first
 opngw logs --follow --since 1h
 
+cd my-worker                                        # wrangler.jsonc, no opngw.yaml
+opngw translate                                     # the opngw.yaml it deploys with; writes nothing
+opngw deploy --prod --wait                          # translates in memory, stops on errors
+
 opngw registry setup registry.example.com           # docker push signs in through the browser
 docker push registry.example.com/acme/shop/api:1.4
 ```

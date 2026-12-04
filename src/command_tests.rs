@@ -382,3 +382,282 @@ async fn storage_lists_copies_and_removes() {
     let (result, _) = opngw(&config, &dir, &["storage", "cp", "a", "b"]).await;
     assert!(matches!(result, Err(Error::Usage(_))));
 }
+
+const WRANGLER: &str = r#"{
+  // A Workers project (opngw ADR-0122)
+  "name": "shop",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "d1_databases": [{ "binding": "DB", "database_name": "shop" }],
+}"#;
+
+const TRANSLATED: &str = "# Generated from wrangler.jsonc by opngw; edit wrangler.jsonc instead.\nversion: 1\nname: shop\ncomponents:\n  worker:\n    kind: isolate\n    preset: wrangler\nresources:\n  shop: { kind: sqlite, binding: DB }\nenvironments:\n  production: {}\n";
+
+/// The dry run of opngw ADR-0122: a configuration with an `ai` binding is refused.
+fn translation(seen: &Seen) -> (u16, String) {
+    let request: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
+    let config = request["files"]["wrangler.jsonc"]
+        .as_str()
+        .unwrap_or_default();
+    let secret = json!({
+        "level": "info", "path": "", "code": "secret_names",
+        "message": "set API_KEY with `opngw env add API_KEY`",
+        "docs": "https://developers.opngw.com/reference/wrangler#secret_names",
+    });
+    let answer = if config.contains("\"ai\"") {
+        json!({
+            "source": "wrangler.jsonc",
+            "framework": null,
+            "ok": false,
+            "manifest": null,
+            "dockerfiles": null,
+            "diagnostics": [
+                {
+                    "level": "error", "path": "ai", "code": "unsupported_binding",
+                    "message": "Workers AI is not available on opngw",
+                    "docs": "https://developers.opngw.com/reference/wrangler#unsupported_binding",
+                },
+                secret,
+            ],
+        })
+    } else {
+        json!({
+            "source": "wrangler.jsonc",
+            "framework": { "id": "hono", "name": "Hono", "adapter": null },
+            "ok": true,
+            "manifest": TRANSLATED,
+            "dockerfiles": { "worker": "FROM node:22-alpine AS build\n" },
+            "diagnostics": [
+                {
+                    "level": "warning", "path": "limits.cpu_ms", "code": "not_enforced",
+                    "message": "workerd has no per-request CPU limit",
+                    "docs": "https://developers.opngw.com/reference/wrangler#not_enforced",
+                },
+                secret,
+            ],
+        })
+    };
+    (200, answer.to_string())
+}
+
+fn workers_api() -> Fake {
+    Fake::start(|seen: &Seen| {
+        match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/me") => (200, me()),
+        ("POST", "/tenants/t1/applications/translate") => translation(seen),
+        ("GET", "/tenants/t1/applications?limit=200") => (
+            200,
+            json!({ "applications": [], "total": 0 }).to_string(),
+        ),
+        ("POST", "/tenants/t1/applications") => (201, application(TRANSLATED)),
+        ("GET", "/tenants/t1/applications?q=shop&limit=200") => (
+            200,
+            json!({ "applications": [{ "id": "a1", "name": "shop" }], "total": 1 }).to_string(),
+        ),
+        ("GET", "/tenants/t1/applications/a1") => (200, application("version: 1\nname: shop\n")),
+        ("PUT", "/tenants/t1/applications/a1") => (200, application(TRANSLATED)),
+        ("GET", "/tenants/t1/applications/a1/source") => (
+            404,
+            json!({ "error": "not_found", "message": "not found" }).to_string(),
+        ),
+        ("POST", "/tenants/t1/applications/a1/deployments") => (
+            201,
+            json!({ "id": "d1", "environment": "production", "status": "building" }).to_string(),
+        ),
+        _ => (
+            404,
+            json!({ "error": "not_found", "message": format!("unexpected {} {}", seen.method, seen.path) })
+                .to_string(),
+        ),
+    }
+    })
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one story: translate, write, link, deploy, refuse
+async fn workers_projects_translate_without_writing() {
+    let fake = workers_api();
+    let dir = temp("workers");
+    let config = logged_in(&dir, &fake.url);
+    let project = dir.join("shop");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("wrangler.jsonc"), WRANGLER).unwrap();
+    std::fs::write(
+        project.join("package.json"),
+        r#"{"dependencies":{"hono":"4"}}"#,
+    )
+    .unwrap();
+    std::fs::write(project.join(".dev.vars.example"), "API_KEY=\n").unwrap();
+
+    // The preview: manifest, then the diagnostics grouped by level; nothing written.
+    let (result, text) = opngw(
+        &config,
+        &project,
+        &["translate", "--host", "shop.example.com"],
+    )
+    .await;
+    result.unwrap();
+    assert!(text.starts_with(TRANSLATED), "{text}");
+    assert!(
+        text.contains("./wrangler.jsonc (Hono) runs on opngw: 1 warning, 1 note.\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Warnings (1):\n  limits.cpu_ms: workerd has no per-request CPU limit [not_enforced]\n    https://developers.opngw.com/reference/wrangler#not_enforced\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("Notes (1):\n  wrangler.jsonc: set API_KEY"),
+        "{text}"
+    );
+    assert!(text.contains("Pass --write"), "{text}");
+    assert!(!project.join("opngw.yaml").exists());
+    let sent: serde_json::Value = serde_json::from_str(
+        &fake
+            .body("POST /tenants/t1/applications/translate")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sent["host"], "shop.example.com");
+    assert_eq!(sent["files"]["wrangler.jsonc"], WRANGLER);
+    assert_eq!(sent["files"][".dev.vars.example"], "API_KEY=\n");
+    assert!(sent["files"]["package.json"].is_string());
+
+    // --json is the API's answer.
+    let (result, text) = opngw(&config, &project, &["translate", "--json"]).await;
+    result.unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        answer["dockerfiles"]["worker"],
+        "FROM node:22-alpine AS build\n"
+    );
+
+    // --write keeps it; a second --write needs --force.
+    let (result, text) = opngw(&config, &project, &["translate", "--write"]).await;
+    result.unwrap();
+    assert!(text.contains("Wrote ./opngw.yaml"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(project.join("opngw.yaml")).unwrap(),
+        TRANSLATED
+    );
+    let (result, _) = opngw(&config, &project, &["translate", "--write"]).await;
+    assert!(matches!(result, Err(Error::Usage(m)) if m.contains("--force")));
+    std::fs::remove_file(project.join("opngw.yaml")).unwrap();
+
+    // link creates the application from the translation, without a file.
+    let (result, text) = opngw(&config, &project, &["link", "--yes"]).await;
+    result.unwrap();
+    assert!(
+        text.contains("Created application shop from ./wrangler.jsonc."),
+        "{text}"
+    );
+    let created: serde_json::Value =
+        serde_json::from_str(&fake.body("POST /tenants/t1/applications").unwrap()).unwrap();
+    assert_eq!(created["manifest"], TRANSLATED);
+
+    // deploy stores the translation and deploys; still no opngw.yaml.
+    let (result, text) = opngw(&config, &project, &["deploy", "--prod"]).await;
+    result.unwrap();
+    assert!(text.contains("Warnings (1):"), "{text}");
+    assert!(
+        text.contains("Stored the translation of ./wrangler.jsonc as the manifest of shop."),
+        "{text}"
+    );
+    assert!(text.contains("Deploying shop to production"), "{text}");
+    let stored: serde_json::Value =
+        serde_json::from_str(&fake.body("PUT /tenants/t1/applications/a1").unwrap()).unwrap();
+    assert_eq!(stored["manifest"], TRANSLATED);
+    assert!(!project.join("opngw.yaml").exists());
+
+    // Errors stop the deployment before anything is stored or started.
+    let before = fake.requests().len();
+    std::fs::write(
+        project.join("wrangler.jsonc"),
+        WRANGLER.replace("\"main\"", "\"ai\": { \"binding\": \"AI\" },\n  \"main\""),
+    )
+    .unwrap();
+    let (result, text) = opngw(&config, &project, &["deploy", "--prod"]).await;
+    assert!(
+        matches!(&result, Err(Error::Invalid(m)) if m == "./wrangler.jsonc cannot run on opngw (1 error, 1 note); nothing was deployed"),
+        "{result:?}"
+    );
+    assert!(
+        text.contains("./wrangler.jsonc cannot run on opngw: 1 error, 1 note.\nErrors (1):\n  ai: Workers AI is not available on opngw [unsupported_binding]\n    https://developers.opngw.com/reference/wrangler#unsupported_binding\n"),
+        "{text}"
+    );
+    let after = fake.requests()[before..].to_vec();
+    assert!(
+        after
+            .iter()
+            .all(|r| !r.starts_with("PUT") && !r.contains("/deployments")),
+        "{after:?}"
+    );
+    let (result, _) = opngw(&config, &project, &["translate", "--write"]).await;
+    assert!(matches!(result, Err(Error::Invalid(m)) if m.ends_with("nothing was written")));
+    assert!(!project.join("opngw.yaml").exists());
+
+    // Without a Wrangler file there is nothing to translate.
+    let (result, _) = opngw(&config, &dir, &["translate"]).await;
+    assert!(matches!(result, Err(Error::Usage(m)) if m.contains("no Wrangler configuration")));
+    assert!(
+        fake.requests().iter().all(|r| !r.contains("unexpected")),
+        "{:?}",
+        fake.requests()
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_wrangler_deployment_lists_its_errors() {
+    let fake = Fake::start(|seen: &Seen| {
+        match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/me") => (200, me()),
+        ("GET", "/tenants/t1/applications?q=shop&limit=200") => (
+            200,
+            json!({ "applications": [{ "id": "a1", "name": "shop" }], "total": 1 }).to_string(),
+        ),
+        ("GET", "/tenants/t1/applications/a1") => (200, application("version: 1\nname: shop\n")),
+        ("POST", "/tenants/t1/applications/a1/deployments") => (
+            422,
+            json!({
+                "error": "wrangler_unsupported",
+                "message": "site: Workers Sites are not supported (https://developers.opngw.com/reference/wrangler#workers_sites)",
+                "diagnostics": [{
+                    "level": "error", "path": "site", "code": "workers_sites",
+                    "message": "Workers Sites are not supported; use assets",
+                    "docs": "https://developers.opngw.com/reference/wrangler#workers_sites",
+                }],
+            })
+            .to_string(),
+        ),
+        _ => (404, json!({ "error": "not_found", "message": "not found" }).to_string()),
+    }
+    });
+    let dir = temp("refused");
+    let config = logged_in(&dir, &fake.url);
+    let (result, text) = opngw(&config, &dir, &["deploy", "--app", "shop", "--prod"]).await;
+    assert!(
+        matches!(&result, Err(Error::Invalid(m)) if m.contains("shop was not deployed")),
+        "{result:?}"
+    );
+    assert!(
+        text.contains("Errors (1):\n  site: Workers Sites are not supported; use assets [workers_sites]\n    https://developers.opngw.com/reference/wrangler#workers_sites\n"),
+        "{text}"
+    );
+    // With --json the error itself carries the diagnostics.
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &["deploy", "--app", "shop", "--prod", "--json"],
+    )
+    .await;
+    let message = result.unwrap_err().to_string();
+    assert!(
+        message.contains("cannot run on opngw")
+            && message.contains("site: Workers Sites are not supported; use assets [workers_sites] (https://developers.opngw.com/reference/wrangler#workers_sites)"),
+        "{message}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

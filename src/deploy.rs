@@ -1,6 +1,7 @@
-//! `opngw deploy` (ADR-0089, step 2): pushes a changed `opngw.yaml`, starts a deployment of the
-//! linked application and, with `--wait`, follows it: status, build output and containers, then
-//! the addresses it serves.
+//! `opngw deploy` (ADR-0089, step 2): pushes a changed `opngw.yaml` (or the translation of a
+//! Workers project's Wrangler file, opngw ADR-0122), starts a deployment of the linked application
+//! and, with `--wait`, follows it: status, build output and containers, then the addresses it
+//! serves.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -109,27 +110,57 @@ pub(crate) struct Request<'a> {
     pub json: bool,
 }
 
-/// Stores `./opngw.yaml` when it differs from the stored manifest (not for an application built
-/// from a connected repository: the deployment reads the manifest there). Whether it was stored.
-async fn push_manifest(target: &mut Target, json: bool, out: &mut dyn Write) -> Result<(), Error> {
+/// The manifest a directory deploys: `./opngw.yaml`, else the translation of its Wrangler file
+/// (opngw ADR-0122), which stays in memory. The text and the file it came from; `None` without
+/// either.
+async fn local_manifest(
+    target: &Target,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<Option<(String, String)>, Error> {
     let path = target.root.join(MANIFEST);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            opngw_core::manifest::parse(&text).map_err(|problems| {
+                let lines: Vec<String> = problems
+                    .iter()
+                    .map(|p| format!("{}:{p}", path.display()))
+                    .collect();
+                Error::Invalid(lines.join("\n"))
+            })?;
+            return Ok(Some((text, MANIFEST.to_owned())));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(Error::Io(path.display().to_string(), e)),
+    }
+    let Some(t) =
+        crate::wrangler::translate(&target.client, &target.tenant, &target.root, None).await?
+    else {
+        return Ok(None);
     };
-    let manifest = opngw_core::manifest::parse(&text).map_err(|problems| {
-        let lines: Vec<String> = problems
-            .iter()
-            .map(|p| format!("{}:{p}", path.display()))
-            .collect();
-        Error::Invalid(lines.join("\n"))
-    })?;
-    if manifest.name != target.app.name {
+    if !json {
+        write(out, &crate::wrangler::report(&t))?;
+    }
+    match t.manifest.clone().filter(|_| t.ok) {
+        Some(text) => Ok(Some((
+            text,
+            t.source.unwrap_or_else(|| "wrangler.jsonc".into()),
+        ))),
+        None => Err(crate::wrangler::refused(&t, "nothing was deployed")),
+    }
+}
+
+/// Stores the directory's manifest when it differs from the stored one (not for an application
+/// built from a connected repository: the deployment reads the manifest there).
+async fn push_manifest(target: &mut Target, json: bool, out: &mut dyn Write) -> Result<(), Error> {
+    let Some((text, origin)) = local_manifest(target, json, out).await? else {
+        return Ok(());
+    };
+    let name = crate::wrangler::name(&text)?;
+    if name != target.app.name {
         return Err(Error::Usage(format!(
-            "{} names application {}, but this directory deploys {}; run `opngw link` again",
-            path.display(),
-            manifest.name,
+            "{} names application {name}, but this directory deploys {}; run `opngw link` again",
+            target.root.join(&origin).display(),
             target.app.name
         )));
     }
@@ -147,8 +178,8 @@ async fn push_manifest(target: &mut Target, json: bool, out: &mut dyn Write) -> 
                 write(
                     out,
                     &format!(
-                        "./{MANIFEST} differs from the stored one, but {} is built from {} \
-                         ({}): the deployment reads opngw.yaml there, so push your changes \
+                        "./{origin} differs from the stored manifest, but {} is built from {} \
+                         ({}): the deployment reads {origin} there, so push your changes \
                          first.\n",
                         target.app.name, source.repository, source.branch
                     ),
@@ -164,12 +195,14 @@ async fn push_manifest(target: &mut Target, json: bool, out: &mut dyn Write) -> 
         .call(Method::PUT, &base, Some(&json!({ "manifest": text })))
         .await?;
     if !json {
+        let what = if origin == MANIFEST {
+            format!("./{MANIFEST}")
+        } else {
+            format!("the translation of ./{origin}")
+        };
         write(
             out,
-            &format!(
-                "Stored ./{MANIFEST} as the manifest of {}.\n",
-                target.app.name
-            ),
+            &format!("Stored {what} as the manifest of {}.\n", target.app.name),
         )?;
     }
     Ok(())
@@ -185,14 +218,33 @@ pub(crate) async fn deploy(
     push_manifest(&mut target, request.json, out).await?;
     let environment = environment(request.environment, request.prod, &target.app.environments)?;
     let base = format!("{}/deployments", target.base());
-    let started: Deployment = target
+    let started: Deployment = match target
         .client
         .call(
             Method::POST,
             &base,
             Some(&json!({ "environment": environment, "images": images })),
         )
-        .await?;
+        .await
+    {
+        // The repository's Wrangler file cannot run (opngw ADR-0122): the deployment's own
+        // translation names every error.
+        Err(Error::Wrangler(diagnostics)) if !request.json => {
+            write(
+                out,
+                &format!(
+                    "The Wrangler configuration of {} cannot run on opngw.\n{}",
+                    target.app.name,
+                    crate::wrangler::diagnostics("wrangler", &diagnostics)
+                ),
+            )?;
+            return Err(Error::Invalid(format!(
+                "{} was not deployed: fix the errors above",
+                target.app.name
+            )));
+        }
+        other => other?,
+    };
     if !request.wait {
         if request.json {
             return write(
