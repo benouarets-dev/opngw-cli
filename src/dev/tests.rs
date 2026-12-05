@@ -179,3 +179,12 @@ fn workerd_comes_from_npm_checked_by_its_sum() {
     assert!(matches!(refused, Err(crate::Error::Invalid(m)) if m.contains("SHA-256")));
     assert!(super::binary::cached(Path::new("/c")).starts_with("/c/workerd"));
 }
+
+#[test]
+fn only_orphaned_process_groups_are_reaped() {
+    let listed = std::collections::BTreeSet::from([100, 200, 300, 400]);
+    // pid ppid pgid: 100 is an orphaned tree (sh → node), 200 has a living parent outside its
+    // group (a reused number), 300 is gone, 400 is a lone orphan.
+    let table = "100 1 100\n101 100 100\n200 50 200\n201 200 200\n400 1 400\n50 1 50\n";
+    assert_eq!(super::groups::orphaned(&listed, table), vec![100, 400]);
+}

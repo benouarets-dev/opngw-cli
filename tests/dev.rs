@@ -97,12 +97,41 @@ fn until(what: &str, patience: Duration, mut check: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-struct Dev(Child);
+/// A running `opngw dev`: dropping it (also on a panic) stops it, kills every process group it
+/// started (`<state>/processes`) and removes the project's copy.
+struct Dev {
+    child: Child,
+    dir: PathBuf,
+}
+
+#[cfg(unix)]
+fn kill_group(pgid: u32, signal: &str) {
+    let _ = Command::new("kill")
+        .args([format!("-{signal}"), format!("-{pgid}")])
+        .stderr(Stdio::null())
+        .status();
+}
 
 impl Drop for Dev {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        #[cfg(unix)]
+        {
+            let pid = self.child.id();
+            kill_group(pid, "TERM");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            kill_group(pid, "KILL");
+            let listed =
+                std::fs::read_to_string(self.dir.join(".opngw/dev/processes")).unwrap_or_default();
+            for pgid in listed.lines().filter_map(|l| l.trim().parse::<u32>().ok()) {
+                kill_group(pgid, "KILL");
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -115,17 +144,27 @@ fn workerd_args() -> Option<Vec<String>> {
 
 fn start(dir: &Path, port: u16, extra: &[String]) -> Dev {
     let log = std::fs::File::create(dir.join("dev.log")).unwrap();
-    let child = Command::new(BIN)
+    // Descriptors this test inherited (a build host's lock on fd 9) stay out of opngw dev and
+    // everything it starts; opngw dev runs in a process group of its own.
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg("for fd in 3 4 5 6 7 8 9; do eval \"exec $fd>&-\"; done; exec \"$@\"")
+        .arg("sh")
+        .arg(BIN)
         .arg("--cwd")
         .arg(dir)
         .args(["dev", "--json", "--port", &port.to_string()])
         .args(extra)
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
-        .stderr(log)
-        .spawn()
-        .unwrap();
-    Dev(child)
+        .stderr(log);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    Dev {
+        child: command.spawn().unwrap(),
+        dir: dir.to_owned(),
+    }
 }
 
 fn log(dir: &Path) -> String {
@@ -164,11 +203,11 @@ fn ready(port: u16, dir: &Path, patience: Duration) {
 
 #[cfg(unix)]
 fn terminate(dev: &mut Dev) -> i32 {
-    let pid = dev.0.id().to_string();
+    let pid = dev.child.id().to_string();
     Command::new("kill").args(["-TERM", &pid]).status().unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if let Some(status) = dev.0.try_wait().unwrap() {
+        if let Some(status) = dev.child.try_wait().unwrap() {
             return status.code().unwrap_or(-1);
         }
         assert!(Instant::now() < deadline, "opngw dev did not stop");
@@ -362,5 +401,4 @@ fn a_workers_project_runs_from_its_wrangler_file() {
         (200, "0 * * * *".into())
     );
     assert_eq!(terminate(&mut dev), 0);
-    let _ = std::fs::remove_dir_all(dir);
 }

@@ -75,37 +75,23 @@ fn pipe(
 
 fn spawn_logged(ctx: &Arc<Context>, name: &str, mut cmd: Command) -> Result<Child, String> {
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(pid) = child.id() {
+        ctx.groups.add(pid);
+    }
     pipe(ctx, name, "stdout", child.stdout.take());
     pipe(ctx, name, "stderr", child.stderr.take());
     Ok(child)
 }
 
-/// Stops a child and its process group: SIGTERM, then SIGKILL after [`STOP_GRACE`].
-pub(crate) async fn stop(child: &mut Child) {
+/// Stops a child and its process group: SIGTERM, then SIGKILL after [`STOP_GRACE`]; what is
+/// left of the group is killed either way.
+pub(crate) async fn stop(ctx: &Context, child: &mut Child) {
     let Some(pid) = child.id() else { return };
-    #[cfg(unix)]
-    {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .stderr(Stdio::null())
-            .status();
-        if tokio::time::timeout(STOP_GRACE, child.wait()).await.is_ok() {
-            return;
-        }
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    super::groups::kill_group(pid, "TERM");
+    let _ = tokio::time::timeout(STOP_GRACE, child.wait()).await;
+    super::groups::kill_group(pid, "KILL");
     let _ = child.kill().await;
+    ctx.groups.remove(pid);
 }
 
 /// Runs one step to its end; its output is the component's.
@@ -133,7 +119,7 @@ async fn step(
             Err(e) => Err(format!("{label}: {e}")),
         },
         () = until_stop(&mut stopping) => {
-            stop(&mut child).await;
+            stop(ctx, &mut child).await;
             Err("stopped".into())
         }
     }
@@ -330,7 +316,7 @@ async fn run_once(
         match spawn_logged(ctx, &format!("{}:objects", unit.name), cmd) {
             Ok(c) => host = Some(c),
             Err(e) => {
-                stop(&mut child).await;
+                stop(ctx, &mut child).await;
                 return Outcome::Failed(format!("class host: {e}"));
             }
         }
@@ -396,9 +382,9 @@ async fn run_once(
             &format!("[{}] files changed; restarting", unit.name),
         );
     }
-    stop(&mut child).await;
+    stop(ctx, &mut child).await;
     if let Some(h) = host.as_mut() {
-        stop(h).await;
+        stop(ctx, h).await;
     }
     outcome
 }
@@ -665,7 +651,7 @@ pub(crate) async fn isolates(
         }
         pending.clear();
         if let Some(mut old) = child.take() {
-            stop(&mut old).await;
+            stop(&ctx, &mut old).await;
         }
         match write_config(&ctx, &isolates, &built) {
             Ok((config, names)) if !names.is_empty() => {
@@ -680,6 +666,9 @@ pub(crate) async fn isolates(
                 cmd.process_group(0);
                 match cmd.spawn() {
                     Ok(mut c) => {
+                        if let Some(pid) = c.id() {
+                            ctx.groups.add(pid);
+                        }
                         workerd_logs(&ctx, &names, c.stdout.take(), c.stderr.take());
                         let first = isolates
                             .iter()
@@ -757,7 +746,7 @@ pub(crate) async fn isolates(
         }
     }
     if let Some(mut c) = child {
-        stop(&mut c).await;
+        stop(&ctx, &mut c).await;
     }
 }
 

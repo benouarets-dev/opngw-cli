@@ -7,6 +7,7 @@
 mod binary;
 mod bindings;
 mod gateway;
+mod groups;
 mod http;
 mod objects;
 mod output;
@@ -109,6 +110,8 @@ pub(crate) struct Context {
     pub stop: tokio_watch::Sender<bool>,
     /// `OPNGW_BINDINGS` of the components.
     pub described: Option<String>,
+    /// The process groups of the components' commands and workerd.
+    pub groups: groups::Groups,
 }
 
 impl Context {
@@ -282,6 +285,13 @@ async fn session(
     }
     let state = absolute(root, &args.persist_to);
     std::fs::create_dir_all(&state).map_err(|e| Error::Io(state.display().to_string(), e))?;
+    let reaped = groups::reap(&state);
+    if reaped > 0 {
+        output.info(
+            None,
+            &format!("stopped {reaped} process group(s) an earlier opngw dev left running"),
+        );
+    }
     let io = |what: &str| {
         let what = what.to_owned();
         move |e: std::io::Error| Error::Io(what.clone(), e)
@@ -385,6 +395,7 @@ async fn session(
         objects: objects::Objects::default(),
         stop,
         described,
+        groups: groups::Groups::new(&state),
     });
     for unit in &plan.units {
         let p = ports.get(&unit.name).copied().unwrap_or(supervisor::Ports {
@@ -474,6 +485,7 @@ async fn session(
                 gateway_server.abort();
                 ticker.abort();
                 let _ = runtime.close();
+                ctx.groups.kill_all();
                 return Err(e);
             }
         };
@@ -562,6 +574,7 @@ async fn session(
     for task in tasks {
         let _ = tokio::time::timeout(Duration::from_secs(10), task).await;
     }
+    ctx.groups.kill_all();
     front_server.abort();
     gateway_server.abort();
     ticker.abort();
