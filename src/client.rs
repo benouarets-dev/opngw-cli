@@ -335,8 +335,9 @@ pub(crate) fn http_client(
     Ok(HttpClient::builder(TokioExecutor::new()).build(connector))
 }
 
-/// The message of an error answer (`{"error": …, "message": …}`); a refused Wrangler
-/// configuration (`422 wrangler_unsupported`, opngw ADR-0122) keeps its diagnostics.
+/// The message of an error answer (`{"error": …, "message": …}`, or Cloudflare's envelope); a
+/// refused Wrangler configuration (`422 wrangler_unsupported`, opngw ADR-0122) keeps its
+/// diagnostics.
 fn api_error(status: StatusCode, body: &[u8]) -> Error {
     #[derive(serde::Deserialize)]
     struct ErrorBody {
@@ -345,6 +346,10 @@ fn api_error(status: StatusCode, body: &[u8]) -> Error {
         message: String,
         #[serde(default)]
         diagnostics: Vec<crate::wrangler::Diagnostic>,
+    }
+    // Cloudflare's envelope of the email sending calls (opngw ADR-0117 §3).
+    if let Some(message) = crate::email::envelope_error(body) {
+        return Error::Api(status, message);
     }
     match serde_json::from_slice::<ErrorBody>(body) {
         Ok(b) if b.error == "wrangler_unsupported" && !b.diagnostics.is_empty() => {

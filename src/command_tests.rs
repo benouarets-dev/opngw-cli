@@ -661,3 +661,310 @@ async fn a_refused_wrangler_deployment_lists_its_errors() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A sending domain view of the management API (opngw ADR-0117 §7).
+fn sending_domain(domain: &str, status: &str, enabled: bool) -> serde_json::Value {
+    json!({
+        "domain": domain, "zone": "example.com", "subdomain": "", "status": status,
+        "enabled": enabled, "drop_suppressed_recipients": false, "selector": "s1",
+        "return_path": format!("bounce.{domain}"), "dns_mode": "manual", "dns_provider_id": null,
+        "records": [{ "purpose": "dkim", "type": "TXT", "name": format!("s1._domainkey.{domain}"),
+                      "value": "v=DKIM1; p=AAA", "required": true, "status": "missing" }],
+        "existing": [], "dmarc": null, "checked_at": null, "verified_at": null,
+        "created_at": "2026-12-05T10:00:00Z",
+    })
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one story: every `email sending` call
+async fn email_sending_domains_and_messages() {
+    let fake = Fake::start(|seen: &Seen| {
+        let ok = |v: serde_json::Value| (200, v.to_string());
+        let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap_or_default();
+        let sent = json!({ "success": true, "errors": [], "messages": [], "result": {
+            "message_id": "<abc@mail.example.com>", "delivered": [], "queued": ["b@y.test"],
+            "permanent_bounces": [], "suppressed_recipients": [] } });
+        match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/me") => (200, me()),
+            ("GET", "/tenants/t1/email/domains?offset=0&limit=200") => ok(json!({
+                "domains": [sending_domain("example.com", "verified", false)], "total": 1,
+            })),
+            ("GET", "/tenants/t1/email/domains/example.com") => {
+                ok(sending_domain("example.com", "verified", false))
+            }
+            ("POST", "/tenants/t1/email/domains") => (
+                201,
+                sending_domain("mail.example.com", "pending", true).to_string(),
+            ),
+            ("PATCH", "/tenants/t1/email/domains/example.com") => {
+                let mut view = sending_domain("example.com", "verified", true);
+                for (key, value) in body.as_object().unwrap() {
+                    view[key] = value.clone();
+                }
+                ok(view)
+            }
+            ("POST", "/tenants/t1/email/domains/example.com/verify") => {
+                ok(sending_domain("example.com", "verified", true))
+            }
+            ("POST", "/tenants/t1/email/sending/send") if body["to"] == "blocked@y.test" => (
+                400,
+                json!({ "success": false, "messages": [], "result": null, "errors": [{
+                    "code": 10205, "message": "email.sending.error.email.recipient_suppressed",
+                    "detail": "on the suppression list: blocked@y.test" }] })
+                .to_string(),
+            ),
+            ("POST", "/tenants/t1/email/sending/send" | "/tenants/t1/email/sending/send_raw") => {
+                ok(sent)
+            }
+            _ => (
+                404,
+                json!({ "error": "not_found", "message": "not found" }).to_string(),
+            ),
+        }
+    });
+    let dir = temp("email");
+    let config = logged_in(&dir, &fake.url);
+
+    let (result, text) = opngw(&config, &dir, &["email", "sending", "list"]).await;
+    result.unwrap();
+    assert_eq!(
+        text,
+        "DOMAIN       STATUS    ENABLED\nexample.com  verified  no\n"
+    );
+
+    // A new domain is added as a subdomain of its zone; the records follow.
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "email",
+            "sending",
+            "enable",
+            "mail.example.com",
+            "--zone",
+            "example.com",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.starts_with("Email Sending enabled for mail.example.com.\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("TXT record:\n  Name:     s1._domainkey.mail.example.com\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("opngw email sending verify mail.example.com"),
+        "{text}"
+    );
+    let added: serde_json::Value =
+        serde_json::from_str(&fake.body("POST /tenants/t1/email/domains").unwrap()).unwrap();
+    assert_eq!(added, json!({ "zone": "example.com", "subdomain": "mail" }));
+
+    // An existing, disabled domain is turned on again and checked.
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["email", "sending", "enable", "Example.com", "--verify"],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.starts_with("Email Sending enabled again for example.com.\n"),
+        "{text}"
+    );
+    assert!(text.contains("The domain is verified"), "{text}");
+
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "email",
+            "sending",
+            "settings",
+            "example.com",
+            "--drop-suppressed-recipients",
+            "on",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.contains("  Drop suppressed recipients: true\n"),
+        "{text}"
+    );
+
+    let (result, text) = opngw(&config, &dir, &["email", "sending", "dns", "example.com"]).await;
+    result.unwrap();
+    assert!(
+        text.contains("  Content:  v=DKIM1; p=AAA\n  Status:   missing\n"),
+        "{text}"
+    );
+
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["email", "sending", "verify", "example.com"],
+    )
+    .await;
+    result.unwrap();
+    assert!(text.starts_with("example.com: verified\n"), "{text}");
+
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["email", "sending", "disable", "example.com", "--force"],
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(text, "Email Sending disabled for example.com\n");
+    let patches: Vec<String> = fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.method == "PATCH")
+        .map(|s| s.body.clone())
+        .collect();
+    assert_eq!(
+        patches,
+        [
+            r#"{"enabled":true}"#,
+            r#"{"drop_suppressed_recipients":true}"#,
+            r#"{"enabled":false}"#
+        ]
+    );
+
+    // Without --force it asks; "no" changes nothing.
+    let client = crate::Client::new(&fake.url, "opngw_pat_test", None).unwrap();
+    let mut answer = std::io::Cursor::new(b"n\n".to_vec());
+    let mut prompt = crate::project::Prompt {
+        input: Some(&mut answer),
+    };
+    let command = crate::command()
+        .try_get_matches_from(["opngw", "email", "sending", "disable", "example.com"])
+        .unwrap();
+    let crate::Command::Email(command) =
+        <crate::Cli as clap::FromArgMatches>::from_arg_matches(&command)
+            .unwrap()
+            .command
+    else {
+        panic!("not an email command");
+    };
+    let mut out = Vec::new();
+    crate::email::run(&client, "t1", command, &mut prompt, &mut out)
+        .await
+        .unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.ends_with("[y/N] Not disabling.\n"), "{text}");
+    assert_eq!(
+        fake.requests()
+            .iter()
+            .filter(|r| r.starts_with("PATCH"))
+            .count(),
+        3
+    );
+
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "email",
+            "sending",
+            "send",
+            "--from",
+            "shop@mail.example.com",
+            "--from-name",
+            "Shop",
+            "--to",
+            "b@y.test",
+            "--subject",
+            "Hi",
+            "--html",
+            "<p>Hi</p>",
+            "--header",
+            "X-Tag:a",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        text,
+        "Message-ID: <abc@mail.example.com>\nQueued for: b@y.test\n"
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(&fake.body("POST /tenants/t1/email/sending/send").unwrap()).unwrap();
+    assert_eq!(
+        body["from"],
+        json!({ "address": "shop@mail.example.com", "name": "Shop" })
+    );
+    assert_eq!(body["headers"], json!({ "X-Tag": "a" }));
+
+    let mime = dir.join("message.eml");
+    std::fs::write(
+        &mime,
+        "From: shop@mail.example.com\r\nSubject: Hi\r\n\r\nHi\r\n",
+    )
+    .unwrap();
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "email",
+            "sending",
+            "send-raw",
+            "--from",
+            "shop@mail.example.com",
+            "--to",
+            "b@y.test",
+            "--mime-file",
+            mime.to_str().unwrap(),
+            "--json",
+        ],
+    )
+    .await;
+    result.unwrap();
+    let printed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(printed["message_id"], "<abc@mail.example.com>");
+    let body: serde_json::Value = serde_json::from_str(
+        &fake
+            .body("POST /tenants/t1/email/sending/send_raw")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["recipients"], json!(["b@y.test"]));
+    assert!(
+        body["mime_message"]
+            .as_str()
+            .unwrap()
+            .starts_with("From: shop@")
+    );
+
+    // Cloudflare's error envelope: the detail and the numeric code.
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &[
+            "email",
+            "sending",
+            "send",
+            "--from",
+            "shop@mail.example.com",
+            "--to",
+            "blocked@y.test",
+            "--subject",
+            "Hi",
+            "--text",
+            "Hi",
+        ],
+    )
+    .await;
+    let message = result.unwrap_err().to_string();
+    assert_eq!(
+        message,
+        "on the suppression list: blocked@y.test (code 10205) (HTTP 400)"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

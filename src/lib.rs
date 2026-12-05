@@ -39,6 +39,8 @@
 //! opngw storage ls media/photos/
 //! opngw storage cp photo.jpg s3://media/photos/
 //! opngw storage rm media/photos/photo.jpg
+//! opngw email sending enable mail.example.com --zone example.com
+//! opngw email sending send --from shop@mail.example.com --to a@example.org --subject Hi --text Hi
 //! ```
 
 mod app;
@@ -49,6 +51,7 @@ pub mod credential_helper;
 mod deploy;
 mod dev;
 mod device;
+mod email;
 mod env;
 mod environments;
 mod login;
@@ -272,6 +275,9 @@ enum Command {
     /// Buckets of the object storage and their objects (opngw ADR-0105).
     #[command(subcommand)]
     Storage(StorageCommand),
+    /// Email Service: sending domains and messages, like `wrangler email` (opngw ADR-0117).
+    #[command(subcommand)]
+    Email(email::Command),
 }
 
 #[derive(Debug, Subcommand)]
@@ -597,6 +603,7 @@ pub fn command() -> clap::Command {
 /// # Errors
 ///
 /// Returns why the command failed; [`Error::Args`] also carries help and version output.
+#[allow(clippy::too_many_lines)] // one dispatch over every command
 pub async fn run<I, T>(args: I, out: &mut dyn Write) -> Result<(), Error>
 where
     I: IntoIterator<Item = T>,
@@ -673,6 +680,9 @@ where
                 }
                 StorageCommand::Rm { path } => storage::remove(&client, &tenant, &path, out).await,
             };
+        }
+        Command::Email(command) => {
+            return email::run_on_terminal(&client, &tenant, command, out).await;
         }
         _ => unreachable!("handled above"),
     };
