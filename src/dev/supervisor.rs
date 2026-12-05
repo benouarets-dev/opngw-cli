@@ -569,12 +569,13 @@ fn worker(
     })
 }
 
-/// Writes the host's config for the isolates that built; returns their names.
+/// Writes the host's config for the isolates that built; returns their names and whether workerd
+/// needs `--experimental` (Worker Loaders, opngw ADR-0135 §1).
 fn write_config(
     ctx: &Context,
     isolates: &[IsolateUnit],
     built: &BTreeSet<String>,
-) -> Result<(PathBuf, Vec<String>), String> {
+) -> Result<(PathBuf, Vec<String>, bool), String> {
     let mut workers = Vec::new();
     let mut failed = Vec::new();
     for iso in isolates.iter().filter(|i| built.contains(&i.unit.name)) {
@@ -608,7 +609,7 @@ fn write_config(
     let config = opngw_workerd::render_with(&host, &opngw_workerd::Layout::local(&ctx.state));
     let path = dir.join("config.capnp");
     std::fs::write(&path, config).map_err(|e| e.to_string())?;
-    Ok((path, names))
+    Ok((path, names, host.experimental()))
 }
 
 /// Runs the isolates in one workerd process; a change rebuilds the changed bundles and restarts
@@ -654,10 +655,13 @@ pub(crate) async fn isolates(
             stop(&ctx, &mut old).await;
         }
         match write_config(&ctx, &isolates, &built) {
-            Ok((config, names)) if !names.is_empty() => {
+            Ok((config, names, experimental)) if !names.is_empty() => {
                 let mut cmd = Command::new(&workerd);
-                cmd.arg("serve")
-                    .arg(&config)
+                cmd.arg("serve");
+                if experimental {
+                    cmd.arg("--experimental");
+                }
+                cmd.arg(&config)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
