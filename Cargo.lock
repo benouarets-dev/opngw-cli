@@ -881,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-core"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64 0.22.1",
  "ring",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "opngw-wrangler"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "base64 0.22.1",
  "opngw-core",
