@@ -13,6 +13,7 @@
 //! opngw registry delete shop/api@sha256:…
 //! opngw logout
 //!
+//! opngw dev                                      # run it locally (wrangler dev), :8787
 //! opngw link                                     # bind this directory to an application
 //! opngw env ls
 //! opngw env add SMTP_PASSWORD --env production   # value from stdin or a hidden prompt
@@ -46,6 +47,7 @@ pub mod client;
 mod command_tests;
 pub mod credential_helper;
 mod deploy;
+mod dev;
 mod device;
 mod env;
 mod environments;
@@ -179,6 +181,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run the application of this directory locally, like `wrangler dev`, without Docker:
+    /// isolates in workerd, other components as processes, local bindings, a gateway on :8787
+    /// and live reload (opngw ADR-0124).
+    Dev(dev::Args),
     /// Remove the link of this directory.
     Unlink,
     /// Deploy the linked application; a changed `./opngw.yaml` is stored first. A Workers
@@ -629,6 +635,7 @@ where
             return login::switch(&options, &dir, &mut stdin.lock(), out).await;
         }
         Command::Registry(command) => return run_registry(command, &options, &dir, out).await,
+        Command::Dev(args) => return dev::run(args, &options, &dir, &cwd).await,
         project @ (Command::Link { .. }
         | Command::Deploy { .. }
         | Command::Translate { .. }

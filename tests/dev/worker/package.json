@@ -1,0 +1,1 @@
+{ "name": "devworker", "private": true, "devDependencies": { "wrangler": "^4" } }

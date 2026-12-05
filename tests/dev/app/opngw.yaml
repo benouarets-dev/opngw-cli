@@ -1,0 +1,34 @@
+# opngw dev's integration test (opngw ADR-0124): an isolate with KV, SQLite, a Durable Object
+# class and cron, a Go API (preset go) consuming a queue, and a Node API with its own dev command
+# that is also the class host of a Durable Object class (ADR-0121).
+version: 1
+name: devtest
+components:
+  edge:
+    kind: isolate
+    build: { context: edge, dockerfile: Dockerfile }
+    isolate: { main: index.js, compatibility_date: 2026-11-01 }
+    routes: [{ host: devtest.localhost, prefix: /, access: { public: true } }]
+    triggers: { cron: ["*/30 * * * *"] }
+  goapi:
+    kind: api
+    preset: go
+    build: { context: goapi }
+    port: 47123
+    env: { GREETING: "hello from ${OPNGW_COMPONENT}" }
+    routes: [{ host: devtest.localhost, prefix: /go, access: { public: true } }]
+    triggers: { queues: [jobs] }
+  nodeapi:
+    kind: api
+    build: { context: nodeapi, dockerfile: Dockerfile }
+    dev: node server.js
+    port: 47123
+    secrets: { API_KEY: api-key }
+    routes: [{ host: devtest.localhost, prefix: /node, access: { public: true } }]
+resources:
+  cache: { kind: kv, binding: CACHE }
+  db: { kind: sqlite, binding: DB }
+  jobs: { kind: queue }
+  mail: { kind: email }
+  counters: { kind: durable_object, class_name: Counter, component: edge }
+  rooms: { kind: durable_object, class_name: Room, component: nodeapi }

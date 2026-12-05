@@ -14,9 +14,20 @@ name = "opngw"
 path = "src/main.rs"
 
 [dependencies]
-# Manifest parsing and audit verification of opngw. A git tag like opngw-agent; to build against an
-# unreleased local checkout see "Developing against a local opngw" in README.md.
-opngw-core = { git = "https://github.com/benouarets-dev/opngw", tag = "v0.1.12" }
+# Manifest parsing and audit verification of opngw. `opngw dev` (opngw ADR-0124) needs crates
+# that are not tagged yet: until opngw and opngw-agent are released with them, they come from
+# sibling checkouts (../opngw, ../opngw-agent); the release switches them to git tags.
+opngw-core = { path = "../opngw/crates/opngw-core" }
+opngw-wrangler = { path = "../opngw/crates/opngw-wrangler" }
+opngw-workerd = { path = "../opngw-agent/crates/opngw-workerd" }
+# The bindings of `opngw dev`: the Rust SDK's dev runtime (bindings RPC v1 on SQLite).
+opngw-sdk = { git = "https://github.com/benouarets-dev/opngw-sdk", rev = "396cf48d32b4466a34707e39202c527e11140f2e", features = ["dev"] }
+base64 = "0.22"
+bytes = "1"
+flate2 = "1"
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+ring = "0.17"
+tar = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 http = "1"
 http-body-util = "0.1"
@@ -29,7 +40,7 @@ serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "2.1.1", default-features = false, features = ["serialize", "deserialize"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "time", "sync", "process", "fs", "io-util"] }
 url = "2"
 webpki-roots = "1"
 

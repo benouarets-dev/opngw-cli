@@ -153,6 +153,62 @@ impl Client {
 }
 
 impl Client {
+    /// Sends a request to `/api/v1{path}` as it is (method, the given headers, raw body) and
+    /// returns the answer whatever its status: `opngw dev --remote` passes binding calls on
+    /// (opngw ADR-0124 §10).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the server cannot be reached or the answer is too large.
+    pub async fn exchange(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &http::HeaderMap,
+        body: Bytes,
+    ) -> Result<http::Response<Bytes>, Error> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("{}/api/v1{path}", self.base))
+            .body(Full::new(body))
+            .map_err(|e| Error::Usage(e.to_string()))?;
+        for (name, value) in headers {
+            request.headers_mut().append(name, value.clone());
+        }
+        let own = request.headers_mut();
+        own.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", self.token)
+                .parse()
+                .map_err(|_| Error::Usage("invalid token".into()))?,
+        );
+        own.insert(
+            header::USER_AGENT,
+            format!("opngw-cli/{}", crate::VERSION)
+                .parse()
+                .map_err(|_| Error::Usage("invalid version".into()))?,
+        );
+        let exchange = async {
+            let response = self
+                .http
+                .request(request)
+                .await
+                .map_err(|e| Error::Http(format!("{}: {e}", self.base)))?;
+            let (parts, body) = response.into_parts();
+            let bytes = http_body_util::Limited::new(body, MAX_RESPONSE)
+                .collect()
+                .await
+                .map_err(|e| Error::Http(e.to_string()))?
+                .to_bytes();
+            Ok::<_, Error>(http::Response::from_parts(parts, bytes))
+        };
+        tokio::time::timeout(TIMEOUT, exchange)
+            .await
+            .map_err(|_| Error::Http(format!("{}: no answer within 60 s", self.base)))?
+    }
+}
+
+impl Client {
     /// Sends raw bytes (an object or a part of one) to `/api/v1{path}` and returns the answer.
     ///
     /// # Errors

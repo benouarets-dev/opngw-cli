@@ -1,0 +1,8 @@
+// A Workers project without opngw.yaml: translated by opngw dev (opngw ADR-0122).
+{
+  "name": "devworker",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-01",
+  "kv_namespaces": [{ "binding": "CACHE", "id": "local" }],
+  "triggers": { "crons": ["0 * * * *"] }
+}
