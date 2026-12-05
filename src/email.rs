@@ -1,6 +1,10 @@
 //! `opngw email sending`: sending domains and messages like wrangler's `email sending` commands
 //! (opngw ADR-0117 §7). Domains go through the management API's `email/domains` calls, messages
 //! through `email/sending/send` and `send_raw`, which answer in Cloudflare's envelope.
+//!
+//! `opngw email domains`: a domain onboarded for sending, routing or both in one flow (opngw
+//! ADR-0133) through `email/onboarding`: added, its DNS records applied through a DNS provider or
+//! printed, then verified once for sending and routing.
 
 use std::fmt::Write as _;
 use std::io::Write;
@@ -22,6 +26,79 @@ pub(crate) enum Command {
     /// Sending domains and messages, like `wrangler email sending`.
     #[command(subcommand)]
     Sending(Sending),
+    /// Onboard domains for sending, routing or both in one flow (opngw ADR-0133).
+    #[command(subcommand)]
+    Domains(Domains),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Domains {
+    /// Onboard a domain: add it, create its DNS records through a DNS provider (or print them
+    /// to create by hand) and optionally verify. Safe to run again; existing mail records of
+    /// the zone (Microsoft 365, Exchange, …) are never changed.
+    Enable(Box<EnableArgs>),
+    /// Verify a domain once for sending and routing; routing turns on when it is verified.
+    Verify {
+        /// The domain.
+        domain: String,
+        /// Print the onboarding as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Steps, DNS records and state of a domain's onboarding.
+    Status {
+        /// The domain.
+        domain: String,
+        /// Print the onboarding as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct EnableArgs {
+    /// The domain, e.g. `example.com` or `mail.example.com`.
+    domain: String,
+    /// DNS zone the domain is in when it is a subdomain (default: the domain itself).
+    #[arg(long)]
+    zone: Option<String>,
+    /// What the domain is for (default: `sending`, or what it has).
+    #[arg(long, value_enum)]
+    purpose: Option<Purpose>,
+    /// `auto` creates the records through a DNS provider of the tenant, `manual` prints them
+    /// (default: `auto` with `--provider` or when the domain uses one, else `manual`).
+    #[arg(long, value_enum)]
+    dns: Option<DnsMode>,
+    /// DNS provider id for `--dns auto` (default: the tenant's only one).
+    #[arg(long)]
+    provider: Option<String>,
+    /// Receive at `<label>.<domain>` instead of the domain itself, e.g. next to Microsoft 365.
+    #[arg(long)]
+    routing_subdomain: Option<String>,
+    /// Receive at a name whose MX records point at another provider (you replace them).
+    #[arg(long)]
+    takeover_apex: bool,
+    /// Verify right away.
+    #[arg(long)]
+    verify: bool,
+    /// Print the onboarding as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+/// What a domain is onboarded for.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum Purpose {
+    Sending,
+    Routing,
+    Both,
+}
+
+/// How the records get into DNS.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum DnsMode {
+    Auto,
+    Manual,
 }
 
 #[derive(Debug, Subcommand)]
@@ -295,8 +372,11 @@ pub(crate) async fn run(
     prompt: &mut Prompt<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    let Command::Sending(command) = command;
     let api = Api { client, tenant };
+    let command = match command {
+        Command::Sending(command) => command,
+        Command::Domains(command) => return domains(&api, command, out).await,
+    };
     match command {
         Sending::Enable {
             domain,
@@ -370,6 +450,146 @@ pub(crate) async fn run(
             write_sent(out, sent, json)
         }
     }
+}
+
+/// Runs an `opngw email domains` command.
+async fn domains(api: &Api<'_>, command: Domains, out: &mut dyn Write) -> Result<(), Error> {
+    let (view, json, domain) = match command {
+        Domains::Enable(args) => {
+            let domain = name(&args.domain)?;
+            let body = onboarding_body(&domain, &args)?;
+            let path = format!("/tenants/{}/email/onboarding", api.tenant);
+            let view = api.client.call(Method::POST, &path, Some(&body)).await?;
+            (view, args.json, domain)
+        }
+        Domains::Verify { domain, json } => {
+            let domain = name(&domain)?;
+            let path = format!("/tenants/{}/email/onboarding/{domain}/verify", api.tenant);
+            let view = api.client.call(Method::POST, &path, None::<&()>).await?;
+            (view, json, domain)
+        }
+        Domains::Status { domain, json } => {
+            let domain = name(&domain)?;
+            let path = format!("/tenants/{}/email/onboarding/{domain}", api.tenant);
+            let view = api.client.call(Method::GET, &path, None::<&()>).await?;
+            (view, json, domain)
+        }
+    };
+    if json {
+        return print_json(out, &view);
+    }
+    write(out, &onboarding_text(&decode(view)?, &domain))
+}
+
+/// The body of `POST …/email/onboarding`: only what was given, so a re-run keeps the rest.
+fn onboarding_body(domain: &str, args: &EnableArgs) -> Result<Value, Error> {
+    let mut body = Map::new();
+    body.insert("name".into(), json!(domain));
+    if let Some(zone) = &args.zone {
+        body.insert("zone".into(), json!(name(zone)?));
+    }
+    if let Some(purpose) = args.purpose {
+        let purpose = match purpose {
+            Purpose::Sending => "sending",
+            Purpose::Routing => "routing",
+            Purpose::Both => "both",
+        };
+        body.insert("purpose".into(), json!(purpose));
+    }
+    if let Some(dns) = args.dns {
+        let dns = match dns {
+            DnsMode::Auto => "auto",
+            DnsMode::Manual => "manual",
+        };
+        body.insert("dns".into(), json!(dns));
+    }
+    if let Some(provider) = &args.provider {
+        body.insert("provider_id".into(), json!(provider));
+    }
+    if let Some(sub) = &args.routing_subdomain {
+        body.insert("routing_subdomain".into(), json!(sub));
+    }
+    if args.takeover_apex {
+        body.insert("takeover_apex".into(), json!(true));
+    }
+    if args.verify {
+        body.insert("verify".into(), json!(true));
+    }
+    Ok(Value::Object(body))
+}
+
+/// A domain's onboarding (opngw ADR-0133).
+#[derive(Debug, Deserialize)]
+struct Onboarding {
+    domain: String,
+    purpose: String,
+    status: String,
+    #[serde(default)]
+    steps: Vec<Step>,
+    #[serde(default)]
+    next: Option<String>,
+    #[serde(default)]
+    records: Vec<Record>,
+    dns: OnboardingDns,
+}
+
+#[derive(Debug, Deserialize)]
+struct Step {
+    id: String,
+    status: String,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OnboardingDns {
+    mode: String,
+    #[serde(default)]
+    errors: Vec<DnsFailure>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DnsFailure {
+    name: String,
+    error: String,
+}
+
+/// The onboarding for people: status, steps, the records and what to do next.
+fn onboarding_text(o: &Onboarding, domain: &str) -> String {
+    let purpose = match o.purpose.as_str() {
+        "both" => "sending and routing",
+        other => other,
+    };
+    let mut text = format!(
+        "{} ({purpose}): {}
+
+",
+        o.domain, o.status
+    );
+    for s in &o.steps {
+        let detail = s.detail.as_deref().unwrap_or_default();
+        let row = format!("  {:<14}{:<17}{detail}", s.id, s.status);
+        text.push_str(row.trim_end());
+        text.push('\n');
+    }
+    for e in &o.dns.errors {
+        let _ = writeln!(text, "  DNS provider: {}: {}", e.name, e.error);
+    }
+    if o.status == "active" {
+        return text;
+    }
+    text.push('\n');
+    text.push_str(if o.dns.mode == "automatic" {
+        "DNS records (created through the DNS provider):\n\n"
+    } else {
+        "Create these DNS records at the domain's DNS provider:\n\n"
+    });
+    text.push_str(&records_text(&o.records));
+    if let Some(next) = &o.next {
+        let _ = writeln!(text, "Next: {next}");
+    }
+    let _ = writeln!(text, "Then verify: opngw email domains verify {domain}");
+    text
 }
 
 /// The management API's email calls of one tenant.

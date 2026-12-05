@@ -39,6 +39,7 @@
 //! opngw storage ls media/photos/
 //! opngw storage cp photo.jpg s3://media/photos/
 //! opngw storage rm media/photos/photo.jpg
+//! opngw email domains enable example.com --purpose both --dns auto --routing-subdomain in
 //! opngw email sending enable mail.example.com --zone example.com
 //! opngw email sending send --from shop@mail.example.com --to a@example.org --subject Hi --text Hi
 //! ```
@@ -275,7 +276,8 @@ enum Command {
     /// Buckets of the object storage and their objects (opngw ADR-0105).
     #[command(subcommand)]
     Storage(StorageCommand),
-    /// Email Service: sending domains and messages, like `wrangler email` (opngw ADR-0117).
+    /// Email Service: domain onboarding (opngw ADR-0133), sending domains and messages, like
+    /// `wrangler email` (opngw ADR-0117).
     #[command(subcommand)]
     Email(email::Command),
 }

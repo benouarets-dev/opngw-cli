@@ -81,6 +81,8 @@ opngw deploy --prod --wait                          # translates in memory, stop
 opngw registry setup registry.example.com           # docker push signs in through the browser
 docker push registry.example.com/acme/shop/api:1.4
 
+opngw email domains enable example.com --purpose both --dns auto   # sending + routing, one verification
+opngw email domains verify example.com              # also: status
 opngw email sending enable mail.example.com --zone example.com   # prints the DNS records
 opngw email sending verify mail.example.com
 opngw email sending send --from shop@mail.example.com --to you@example.org --subject Hi --text Hi

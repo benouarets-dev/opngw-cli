@@ -675,6 +675,121 @@ fn sending_domain(domain: &str, status: &str, enabled: bool) -> serde_json::Valu
     })
 }
 
+fn onboarding(status: &str, mode: &str) -> serde_json::Value {
+    let active = status == "active";
+    let done = |yes: bool| if yes { "done" } else { "pending" };
+    let next = if active {
+        serde_json::Value::Null
+    } else {
+        json!("verify once the records are in DNS")
+    };
+    json!({
+        "domain": "example.com", "zone": "example.com", "purpose": "both", "status": status,
+        "steps": [
+            { "id": "domain", "status": "done" },
+            { "id": "dns", "status": "done" },
+            { "id": "verification", "status": done(active), "code": "not_checked",
+              "detail": "verify once the records are in DNS" },
+            { "id": "sending", "status": done(active) },
+            { "id": "routing", "status": done(active) },
+        ],
+        "next": next,
+        "records": [{ "purpose": "dkim", "type": "TXT", "name": "s1._domainkey.example.com",
+                      "value": "v=DKIM1; p=AAA", "required": true, "status": "unchecked",
+                      "managed_id": "r1" }],
+        "dns": { "mode": mode, "provider_id": null, "providers": [], "changes": [], "errors": [] },
+        "routing_subdomain": "in", "takeover_apex": false,
+        "sending": sending_domain("example.com", "pending", true), "routing": null,
+    })
+}
+
+#[tokio::test]
+async fn email_domains_onboard_in_one_flow() {
+    let fake = Fake::start(
+        |seen: &Seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/me") => (200, me()),
+            ("POST", "/tenants/t1/email/onboarding") => {
+                (201, onboarding("pending", "automatic").to_string())
+            }
+            ("POST", "/tenants/t1/email/onboarding/example.com/verify") => {
+                (200, onboarding("active", "automatic").to_string())
+            }
+            ("GET", "/tenants/t1/email/onboarding/example.com") => {
+                (200, onboarding("pending", "manual").to_string())
+            }
+            _ => (
+                404,
+                json!({ "error": "not_found", "message": "not found" }).to_string(),
+            ),
+        },
+    );
+    let dir = temp("email-domains");
+    let config = logged_in(&dir, &fake.url);
+
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "email",
+            "domains",
+            "enable",
+            "Example.com",
+            "--purpose",
+            "both",
+            "--dns",
+            "auto",
+            "--routing-subdomain",
+            "in",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.starts_with("example.com (sending and routing): pending\n\n  domain        done\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("DNS records (created through the DNS provider):"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Then verify: opngw email domains verify example.com"),
+        "{text}"
+    );
+    let sent: serde_json::Value =
+        serde_json::from_str(&fake.body("POST /tenants/t1/email/onboarding").unwrap()).unwrap();
+    assert_eq!(
+        sent,
+        json!({ "name": "example.com", "purpose": "both", "dns": "auto",
+                "routing_subdomain": "in" })
+    );
+
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["email", "domains", "verify", "example.com"],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.starts_with("example.com (sending and routing): active\n"),
+        "{text}"
+    );
+    assert!(!text.contains("Then verify"), "{text}");
+
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["email", "domains", "status", "example.com"],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.contains("Create these DNS records at the domain's DNS provider:"),
+        "{text}"
+    );
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one story: every `email sending` call
 async fn email_sending_domains_and_messages() {
