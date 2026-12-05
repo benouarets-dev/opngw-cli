@@ -60,6 +60,8 @@ fn api(outcome: &'static str) -> Fake {
                 let (status, log, build) = match n {
                     0 => ("building", "step 1\n", "running"),
                     1 => ("rolling_out", "step 1\nstep 2\n", "succeeded"),
+                    // Live, but its routes are withheld by the gateways.
+                    _ if outcome == "withheld" => ("succeeded", "step 1\nstep 2\n", "succeeded"),
                     _ => (outcome, "step 1\nstep 2\n", "succeeded"),
                 };
                 ok(json!({
@@ -69,6 +71,14 @@ fn api(outcome: &'static str) -> Fake {
                     "message": if outcome == "failed" { Some("health check failed") } else { None },
                     "builds": [{ "component": "web", "status": build, "log": log }],
                     "containers": [{ "component": "web", "replica": 0, "state": "healthy", "current": n > 0 }],
+                    "warnings": if outcome == "withheld" { json!([{
+                        "code": "routes_withheld",
+                        "reason": "directory_unverified",
+                        "directory": "auth",
+                        "hosts": ["shop.example.com"],
+                        "routes": ["shop.example.com/account"],
+                        "message": "the domain of the user directory \"auth\" is not verified",
+                    }]) } else { json!([]) },
                 })
                 .to_string())
             }
@@ -306,6 +316,40 @@ async fn a_failed_deployment_exits_non_zero() {
     assert_eq!(answer["urls"], json!([]));
     // No opngw.yaml in the directory: nothing stored.
     assert!(!fake.requests().iter().any(|r| r.starts_with("PUT")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn withheld_routes_are_not_reported_as_ready() {
+    let fake = api("withheld");
+    let dir = temp("withheld");
+    let config = logged_in(&dir, &fake.url);
+    let args = ["deploy", "--app", "shop", "--env", "production", "--wait"];
+    let (result, text) = opngw(&config, &dir, &args).await;
+    result.unwrap();
+    assert!(!text.contains("Ready."), "{text}");
+    assert!(
+        text.contains(
+            "Live, but not every route is served:\n  warning: routes_withheld \
+             (directory_unverified): the domain of the user directory \"auth\" is not verified\n    \
+             not served: shop.example.com/account\n"
+        ),
+        "{text}"
+    );
+    let fake = api("withheld");
+    let config = logged_in(&dir, &fake.url);
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    let (result, text) = opngw(&config, &dir, &json_args).await;
+    result.unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(answer["status"], "succeeded");
+    assert_eq!(answer["warnings"][0]["reason"], "directory_unverified");
+    assert_eq!(answer["warnings"][0]["hosts"], json!(["shop.example.com"]));
+    assert_eq!(
+        answer["warnings"][0]["routes"],
+        json!(["shop.example.com/account"])
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

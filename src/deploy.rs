@@ -9,7 +9,7 @@ use std::io::Write;
 use std::time::Duration;
 
 use http::{Method, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::project::{MANIFEST, Target};
@@ -36,6 +36,53 @@ pub(crate) struct Deployment {
     pub builds: Option<Vec<Build>>,
     #[serde(default)]
     pub containers: Option<Vec<Container>>,
+    /// What the status does not tell, e.g. routes the gateways withhold although the
+    /// deployment succeeded (`routes_withheld`).
+    #[serde(default)]
+    pub warnings: Vec<Warning>,
+}
+
+/// A warning of a deployment (`DeploymentWarning`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct Warning {
+    /// `routes_withheld`.
+    pub code: String,
+    /// `directory_unverified` or `directory_missing` for `routes_withheld`.
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub directory: String,
+    /// Hosts of the routes the gateways do not serve.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Those routes as host and path prefix (`shop.example.com/account`).
+    #[serde(default)]
+    pub routes: Vec<String>,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// The warnings of a deployment for people, one block each.
+pub(crate) fn warnings_text(warnings: &[Warning]) -> String {
+    let mut text = String::new();
+    for w in warnings {
+        let reason = if w.reason.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", w.reason)
+        };
+        let _ = writeln!(text, "  warning: {}{reason}: {}", w.code, w.message);
+        // Older control planes name the hosts only.
+        let routes = if w.routes.is_empty() {
+            &w.hosts
+        } else {
+            &w.routes
+        };
+        if !routes.is_empty() {
+            let _ = writeln!(text, "    not served: {}", routes.join(", "));
+        }
+    }
+    text
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -293,21 +340,35 @@ pub(crate) async fn deploy(
                     "status": ended.status,
                     "message": ended.message,
                     "urls": urls,
+                    "warnings": ended.warnings,
                 })
             ),
         )?;
     } else if ended.status == "succeeded" {
-        let mut text = String::from("Ready.\n");
-        for url in &urls {
-            let _ = writeln!(text, "  {url}");
-        }
-        write(out, &text)?;
+        write(out, &live(&ended, &urls))?;
     }
     if ended.status == "succeeded" {
         Ok(())
     } else {
         Err(Error::Invalid(failure(&ended)))
     }
+}
+
+/// A live deployment for people: ready, or the routes the gateways withhold (e.g. an unverified
+/// sign-in domain), then its addresses.
+fn live(d: &Deployment, urls: &[String]) -> String {
+    let mut text = if d.warnings.is_empty() {
+        String::from("Ready.\n")
+    } else {
+        format!(
+            "Live, but not every route is served:\n{}",
+            warnings_text(&d.warnings)
+        )
+    };
+    for url in urls {
+        let _ = writeln!(text, "  {url}");
+    }
+    text
 }
 
 /// Why a deployment did not go live.

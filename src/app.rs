@@ -32,6 +32,8 @@ struct Deployment {
     id: String,
     status: String,
     message: Option<String>,
+    #[serde(default)]
+    warnings: Vec<crate::deploy::Warning>,
 }
 
 /// The id of the tenant's application called `name`, if any.
@@ -294,7 +296,16 @@ pub(crate) async fn deploy(
             last.clone_from(&current.status);
         }
         match current.status.as_str() {
-            "succeeded" => return write(out, "Live.\n"),
+            "succeeded" if current.warnings.is_empty() => return write(out, "Live.\n"),
+            "succeeded" => {
+                return write(
+                    out,
+                    &format!(
+                        "Live, but not every route is served:\n{}",
+                        crate::deploy::warnings_text(&current.warnings)
+                    ),
+                );
+            }
             "failed" | "superseded" => {
                 return Err(Error::Invalid(format!(
                     "deployment {}: {}",
