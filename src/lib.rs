@@ -51,6 +51,7 @@ pub mod client;
 #[cfg(test)]
 mod command_tests;
 pub mod credential_helper;
+mod db;
 mod deploy;
 mod dev;
 mod device;
@@ -285,6 +286,10 @@ enum Command {
     /// Buckets of the object storage and their objects (opngw ADR-0105).
     #[command(subcommand)]
     Storage(StorageCommand),
+    /// Databases: SQLite read replicas by region, advisors and PostgreSQL query logs (opngw
+    /// ADR-0125).
+    #[command(subcommand, visible_alias = "database")]
+    Db(db::Command),
     /// Email Service: domain onboarding (opngw ADR-0133), sending domains and messages, like
     /// `wrangler email` (opngw ADR-0117).
     #[command(subcommand)]
@@ -315,6 +320,31 @@ enum StorageCommand {
         /// `<bucket>/<key>` or `s3://<bucket>/<key>`.
         path: String,
     },
+    /// Show a bucket's policy (public prefixes, signed URLs, CORS; opngw ADR-0127 addendum), or
+    /// replace it with `--set <file>` (`-`: standard input).
+    Policy {
+        bucket: String,
+        /// A JSON policy document to store instead of showing the current one.
+        #[arg(long, value_name = "FILE")]
+        set: Option<String>,
+    },
+    /// Print a signed URL for an object: anyone holding it may use it until it expires.
+    #[command(visible_alias = "presign")]
+    Sign {
+        /// `<bucket>/<key>` or `s3://<bucket>/<key>`.
+        path: String,
+        /// `GET`, `HEAD`, `PUT` or `DELETE`.
+        #[arg(long, short = 'X', default_value = "GET")]
+        method: String,
+        /// Lifetime in seconds (at most the bucket policy's maximum, up to 7 days).
+        #[arg(long, default_value_t = 3600)]
+        expires: u32,
+        /// One JSON object instead of the bare URL.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke every signed URL of a bucket by replacing its signing key.
+    RevokeSigned { bucket: String },
 }
 
 /// Which application and environment `opngw env` acts on.
@@ -702,11 +732,24 @@ where
                     storage::copy(&client, &tenant, (&from, &to), out).await
                 }
                 StorageCommand::Rm { path } => storage::remove(&client, &tenant, &path, out).await,
+                StorageCommand::Policy { bucket, set } => {
+                    storage::policy(&client, &tenant, &bucket, set.as_deref(), out).await
+                }
+                StorageCommand::Sign {
+                    path,
+                    method,
+                    expires,
+                    json,
+                } => storage::sign(&client, &tenant, &path, (&method, expires), json, out).await,
+                StorageCommand::RevokeSigned { bucket } => {
+                    storage::revoke(&client, &tenant, &bucket, out).await
+                }
             };
         }
         Command::Email(command) => {
             return email::run_on_terminal(&client, &tenant, command, out).await;
         }
+        Command::Db(command) => return db::run(&client, &tenant, command, out).await,
         _ => unreachable!("handled above"),
     };
     let path = format!("/tenants/{tenant}/config");

@@ -321,6 +321,113 @@ pub(crate) async fn remove(
     writeln!(out, "removed s3://{bucket}/{key}").map_err(|e| Error::Io("output".into(), e))
 }
 
+/// Shows a bucket's policy (opngw ADR-0127 addendum), or replaces it with the JSON document in
+/// `set` (a file, or `-` for standard input).
+///
+/// # Errors
+///
+/// The document cannot be read or is no JSON, or the API refused.
+pub(crate) async fn policy(
+    client: &Client,
+    tenant: &str,
+    bucket: &str,
+    set: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let path = format!("{}/policy", base(tenant, bucket));
+    let answer: serde_json::Value = match set {
+        None => client.call(Method::GET, &path, None::<&()>).await?,
+        Some(source) => {
+            let mut text = String::new();
+            if source == "-" {
+                std::io::stdin()
+                    .read_to_string(&mut text)
+                    .map_err(|e| Error::Io("standard input".into(), e))?;
+            } else {
+                text =
+                    std::fs::read_to_string(source).map_err(|e| Error::Io(source.to_owned(), e))?;
+            }
+            let document: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| Error::Usage(format!("the policy is no JSON: {e}")))?;
+            client.call(Method::PUT, &path, Some(&document)).await?
+        }
+    };
+    let text = serde_json::to_string_pretty(&answer).unwrap_or_default();
+    writeln!(out, "{text}").map_err(|e| Error::Io("output".into(), e))
+}
+
+#[derive(Debug, Deserialize)]
+struct SignedUrl {
+    url: String,
+    expires_at: String,
+}
+
+/// Prints a signed URL for `method` on `s3://bucket/key`, valid for `expires` seconds.
+///
+/// # Errors
+///
+/// The path names no object, or the API refused (the bucket's policy decides).
+pub(crate) async fn sign(
+    client: &Client,
+    tenant: &str,
+    path: &str,
+    (method, expires): (&str, u32),
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let (bucket, key) = remote(path)?;
+    if key.is_empty() {
+        return Err(Error::Usage(format!("name an object: {path}/<key>")));
+    }
+    let method = method.to_ascii_uppercase();
+    let signed: SignedUrl = client
+        .call(
+            Method::POST,
+            &format!("{}/signed-urls", base(tenant, &bucket)),
+            Some(&json!({ "method": method, "key": key, "expires_seconds": expires })),
+        )
+        .await?;
+    let line = if json {
+        json!({ "url": signed.url, "method": method, "key": key, "expires_at": signed.expires_at })
+            .to_string()
+    } else {
+        signed.url
+    };
+    writeln!(out, "{line}").map_err(|e| Error::Io("output".into(), e))
+}
+
+#[derive(Debug, Deserialize)]
+struct SigningKey {
+    signing_generation: u32,
+}
+
+/// Revokes every signed URL of a bucket (its signing key is replaced).
+///
+/// # Errors
+///
+/// The API refused.
+pub(crate) async fn revoke(
+    client: &Client,
+    tenant: &str,
+    bucket: &str,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let (bucket, _) = remote(bucket)?;
+    let key: SigningKey = client
+        .call(
+            Method::POST,
+            &format!("{}/signed-urls/revoke", base(tenant, &bucket)),
+            None::<&()>,
+        )
+        .await?;
+    writeln!(
+        out,
+        "revoked the signed URLs of {bucket} (signing key generation {})",
+        key.signing_generation
+    )
+    .map_err(|e| Error::Io("output".into(), e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

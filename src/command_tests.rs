@@ -427,6 +427,102 @@ async fn storage_lists_copies_and_removes() {
     assert!(matches!(result, Err(Error::Usage(_))));
 }
 
+#[tokio::test]
+async fn storage_policies_and_signed_urls() {
+    let fake = Fake::start(
+        |seen: &Seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/me") => (200, me()),
+            ("GET" | "PUT", "/tenants/t1/storage/buckets/media/policy") => (
+                200,
+                json!({ "bucket": "media", "policy": { "public_prefixes": ["public/"] },
+                    "signing_generation": 0, "updated_at": null })
+                .to_string(),
+            ),
+            ("POST", "/tenants/t1/storage/buckets/media/signed-urls") => (
+                201,
+                json!({ "url": "https://s3.example.com/media/up/a.png?X-Amz-Signature=x",
+                    "method": "PUT", "key": "up/a.png", "expires_at": "2026-12-06T11:00:00Z" })
+                .to_string(),
+            ),
+            ("POST", "/tenants/t1/storage/buckets/media/signed-urls/revoke") => {
+                (200, json!({ "signing_generation": 3 }).to_string())
+            }
+            _ => (
+                404,
+                json!({ "error": "not_found", "message": "not found" }).to_string(),
+            ),
+        },
+    );
+    let dir = temp("storage-policy");
+    let config = logged_in(&dir, &fake.url);
+    let (result, text) = opngw(&config, &dir, &["storage", "policy", "media"]).await;
+    result.unwrap();
+    assert!(text.contains("\"public/\""), "{text}");
+    let file = dir.join("policy.json");
+    std::fs::write(&file, r#"{ "public_prefixes": ["public/"] }"#).unwrap();
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &[
+            "storage",
+            "policy",
+            "media",
+            "--set",
+            file.to_str().unwrap(),
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        fake.body("PUT /tenants/t1/storage/buckets/media/policy")
+            .map(|b| serde_json::from_str::<serde_json::Value>(&b).unwrap()),
+        Some(json!({ "public_prefixes": ["public/"] }))
+    );
+    std::fs::write(&file, "not json").unwrap();
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &[
+            "storage",
+            "policy",
+            "media",
+            "--set",
+            file.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Usage(_))));
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "storage",
+            "sign",
+            "s3://media/up/a.png",
+            "-X",
+            "put",
+            "--expires",
+            "600",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        text,
+        "https://s3.example.com/media/up/a.png?X-Amz-Signature=x\n"
+    );
+    assert_eq!(
+        fake.body("POST /tenants/t1/storage/buckets/media/signed-urls")
+            .map(|b| serde_json::from_str::<serde_json::Value>(&b).unwrap()),
+        Some(json!({ "method": "PUT", "key": "up/a.png", "expires_seconds": 600 }))
+    );
+    let (result, _) = opngw(&config, &dir, &["storage", "sign", "media"]).await;
+    assert!(matches!(result, Err(Error::Usage(_))));
+    let (result, text) = opngw(&config, &dir, &["storage", "revoke-signed", "media"]).await;
+    result.unwrap();
+    assert!(text.contains("generation 3"), "{text}");
+}
+
 const WRANGLER: &str = r#"{
   // A Workers project (opngw ADR-0122)
   "name": "shop",
@@ -1361,4 +1457,134 @@ async fn grants_are_listed_and_approved_by_code() {
         fake.requests()
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn databases_replicas_advisors_and_query_logs() {
+    const ID: &str = "0192f000-0000-7000-8000-000000000001";
+    let fake = Fake::start(
+        |seen: &Seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/me") => (200, me()),
+            ("GET", "/tenants/t1/databases?q=shop&limit=200") => (
+                200,
+                json!({ "databases": [
+                { "id": "x", "name": "shop-old" },
+                { "id": ID, "name": "shop", "kind": "sqlite",
+                  "read_replication": { "mode": "disabled", "regions": [] } }
+            ], "total": 2 })
+                .to_string(),
+            ),
+            ("GET" | "PATCH", path) if path == format!("/tenants/t1/databases/{ID}") => (
+                200,
+                json!({ "id": ID, "name": "shop", "read_replication":
+                    { "mode": "auto", "primary_region": "eu", "regions": ["us"] } })
+                .to_string(),
+            ),
+            ("GET", path) if path == format!("/tenants/t1/databases/{ID}/replicas?limit=200") => (
+                200,
+                json!({ "replicas": [
+                { "node": "db-eu-1", "region": "eu", "role": "primary", "status": null },
+                { "node": "db-us-1", "region": "us", "role": "replica",
+                  "status": { "bookmark": "00-01", "lag_commits": 2, "lag_ms": 40 } }
+            ], "total": 2 })
+                .to_string(),
+            ),
+            ("GET", "/tenants/t1/postgres/pg-1/advisors?limit=500&category=security") => (
+                200,
+                json!({ "findings": [{ "name": "rls_disabled_in_public", "category": "security",
+                "level": "error", "title": "t", "detail": "public.users is open",
+                "remediation": "enable it", "schema": "public", "table": "users" }], "total": 1 })
+                .to_string(),
+            ),
+            ("GET", "/tenants/t1/postgres/pg-1/query-stats?order=mean&limit=20") => (
+                200,
+                json!({ "statements": [{ "query_id": "1", "query": "SELECT  $1", "calls": 3,
+                "total_ms": 300.0, "mean_ms": 100.0, "max_ms": 120.0, "rows": 3 }], "total": 1 })
+                .to_string(),
+            ),
+            ("GET", "/tenants/t1/postgres/pg-1/query-logs?limit=50&min_mean_ms=250") => (
+                200,
+                json!({ "entries": [{ "query": "UPDATE x", "mean_ms": 300.0, "calls": 2,
+                "window_end": "2026-12-06T10:05:00Z" }], "total": 1 })
+                .to_string(),
+            ),
+            _ => (
+                404,
+                json!({ "error": "not_found", "message": "not found" }).to_string(),
+            ),
+        },
+    );
+    let dir = temp("db");
+    let config = logged_in(&dir, &fake.url);
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "db",
+            "replication",
+            "shop",
+            "--mode",
+            "auto",
+            "--regions",
+            "us",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.contains("primary region eu, replica regions us"),
+        "{text}"
+    );
+    let patch = fake
+        .body(&format!("PATCH /tenants/t1/databases/{ID}"))
+        .map(|b| serde_json::from_str::<serde_json::Value>(&b).unwrap())
+        .unwrap();
+    assert_eq!(patch["read_replication"]["mode"], "auto");
+    assert_eq!(patch["read_replication"]["regions"], json!(["us"]));
+    let (result, text) = opngw(&config, &dir, &["db", "replicas", "shop"]).await;
+    result.unwrap();
+    assert!(
+        text.contains("replica\tdb-us-1\tus") && text.contains("lag 2 commits"),
+        "{text}"
+    );
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "db",
+            "advisors",
+            "pg-1",
+            "--postgres",
+            "--category",
+            "security",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.contains("ERROR") && text.contains("public.users is open"),
+        "{text}"
+    );
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["db", "query-stats", "pg-1", "--order", "mean"],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.contains("SELECT $1") && text.contains("3 calls"),
+        "{text}"
+    );
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["db", "query-logs", "pg-1", "--min-mean-ms", "250"],
+    )
+    .await;
+    result.unwrap();
+    assert!(text.contains("UPDATE x"), "{text}");
+    let (result, _) = opngw(&config, &dir, &["db", "replicas", "missing"]).await;
+    assert!(result.is_err());
 }
