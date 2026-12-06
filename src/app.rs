@@ -267,13 +267,25 @@ pub(crate) async fn deploy(
     let images = images(pairs)?;
     let id = require(client, tenant, application).await?;
     let base = format!("/tenants/{tenant}/applications/{id}/deployments");
-    let started: Deployment = client
+    let started: Deployment = match client
         .call(
             Method::POST,
             &base,
             Some(&json!({ "environment": environment, "images": images })),
         )
-        .await?;
+        .await
+    {
+        // Management access waits for a person (opngw ADR-0138).
+        Err(Error::Approval(_, approvals)) => {
+            let started =
+                crate::grants::wait(client, tenant, (application, environment), &approvals, out)
+                    .await?;
+            client
+                .call(Method::GET, &format!("{base}/{started}"), None::<&()>)
+                .await?
+        }
+        other => other?,
+    };
     write(
         out,
         &format!(

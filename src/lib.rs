@@ -19,6 +19,8 @@
 //! opngw env add SMTP_PASSWORD --env production   # value from stdin or a hidden prompt
 //! opngw env pull                                 # variables into .env.local
 //! opngw deploy --prod --wait                     # pushes a changed opngw.yaml first
+//! opngw grants ls                                # management access waiting for approval
+//! opngw grants approve ABCD-EFGH                 # the waiting deployment starts
 //! opngw translate                                # opngw.yaml of a Workers project (wrangler.jsonc)
 //! opngw logs --follow --since 1h
 //! opngw logs --build
@@ -55,6 +57,7 @@ mod device;
 mod email;
 mod env;
 mod environments;
+mod grants;
 mod login;
 mod logs;
 pub mod node;
@@ -108,6 +111,10 @@ pub enum Error {
     /// ADR-0122): its error diagnostics.
     #[error("{}", wrangler::rejection(.0))]
     Wrangler(Vec<wrangler::Diagnostic>),
+    /// A deployment waits for a person to approve what it asks for (`422 approval_required`,
+    /// opngw ADR-0138): the server's message and the approvals.
+    #[error("{0}")]
+    Approval(String, Vec<client::Approval>),
 }
 
 #[derive(Debug, Parser)]
@@ -193,6 +200,8 @@ enum Command {
     Unlink,
     /// Deploy the linked application; a changed `./opngw.yaml` is stored first. A Workers
     /// project without `opngw.yaml` is translated from its Wrangler file (nothing is written).
+    /// Management access that needs approval prints a link and a code and waits for the
+    /// decision (with `--json`: prints the approvals and exits non-zero).
     Deploy {
         /// Application name or id instead of the link.
         #[arg(long)]
@@ -280,6 +289,10 @@ enum Command {
     /// `wrangler email` (opngw ADR-0117).
     #[command(subcommand)]
     Email(email::Command),
+    /// Management access of applications (opngw ADR-0138): approve or deny what a deployment
+    /// asks for, rotate or revoke a grant's token.
+    #[command(subcommand, visible_alias = "grant")]
+    Grants(grants::Command),
 }
 
 #[derive(Debug, Subcommand)]
@@ -645,6 +658,14 @@ where
         }
         Command::Registry(command) => return run_registry(command, &options, &dir, out).await,
         Command::Dev(args) => return dev::run(args, &options, &dir, &cwd).await,
+        Command::Grants(command) => {
+            let stdin = std::io::stdin();
+            let mut lock = stdin.is_terminal().then(|| stdin.lock());
+            let mut prompt = project::Prompt {
+                input: lock.as_mut().map(|l| l as &mut dyn std::io::BufRead),
+            };
+            return grants::run(command, &options, &dir, &mut prompt, out).await;
+        }
         project @ (Command::Link { .. }
         | Command::Deploy { .. }
         | Command::Translate { .. }

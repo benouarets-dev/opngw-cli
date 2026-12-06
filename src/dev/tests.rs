@@ -125,6 +125,63 @@ fn components_run_with_their_presets_steps_or_dev() {
 }
 
 #[test]
+fn management_access_comes_from_dev_vars() {
+    let dir = temp("management");
+    std::fs::write(
+        dir.join("opngw.yaml"),
+        "version: 1\nname: crm\ncomponents:\n  api:\n    kind: api\n    preset: go\n    build: { context: api }\n    env:\n      CONTROL: \"${mgmt-url}\"\n    secrets:\n      TOKEN: mgmt-token\n    routes:\n      - { host: crm.example.com, access: { public: true } }\nresources:\n  auth: { kind: oidc, directory: Crm }\n  mgmt: { kind: management_access, scopes: [people:read], directory: auth }\n",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(
+        dir.join(".dev.vars"),
+        "mgmt-url=https://console.example.com\n",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let loaded = project::load(&dir).unwrap_or_else(|e| panic!("{e}"));
+    let values = project::Values::read(&dir, &[]).unwrap_or_else(|e| panic!("{e}"));
+    let plan = project::plan(&loaded, None, &values).unwrap_or_else(|e| panic!("{e}"));
+    let api = plan
+        .units
+        .iter()
+        .find(|u| u.name == "api")
+        .unwrap_or_else(|| panic!("no api"));
+    assert_eq!(api.env["CONTROL"], "https://console.example.com");
+    assert!(
+        plan.warnings
+            .iter()
+            .any(|w| w.starts_with("management access mgmt")
+                && w.contains("add mgmt-tenant-id=…, mgmt-token=… to .dev.vars")),
+        "{:?}",
+        plan.warnings
+    );
+    // With every value given, nothing is said.
+    let values = project::Values::read(
+        &dir,
+        &[
+            "mgmt-tenant-id=t1".to_owned(),
+            "mgmt-token=opngw_mgmt_x".to_owned(),
+        ],
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let plan = project::plan(&loaded, None, &values).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        !plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("management access")),
+        "{:?}",
+        plan.warnings
+    );
+    let api = plan
+        .units
+        .iter()
+        .find(|u| u.name == "api")
+        .unwrap_or_else(|| panic!("no api"));
+    assert_eq!(api.env["TOKEN"], "opngw_mgmt_x");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn workers_projects_are_translated_locally() {
     let dir = temp("wrangler");
     std::fs::write(

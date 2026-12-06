@@ -1,7 +1,8 @@
 //! `opngw deploy` (ADR-0089, step 2): pushes a changed `opngw.yaml` (or the translation of a
 //! Workers project's Wrangler file, opngw ADR-0122), starts a deployment of the linked application
 //! and, with `--wait`, follows it: status, build output and containers, then the addresses it
-//! serves.
+//! serves. A deployment whose management access needs approval (opngw ADR-0138) waits for it and
+//! continues with the deployment the approval started.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -255,7 +256,42 @@ async fn push_manifest(target: &mut Target, json: bool, out: &mut dyn Write) -> 
     Ok(())
 }
 
+/// A deployment that waits for management access (opngw ADR-0138): with `--json` the approvals
+/// are printed and the deploy fails; else the link and code are shown, the decision is awaited,
+/// and the deployment the control plane started on approval is returned.
+async fn approved(
+    target: &Target,
+    request: &Request<'_>,
+    (environment, base): (&str, &str),
+    (message, approvals): (String, Vec<crate::client::Approval>),
+    out: &mut dyn Write,
+) -> Result<Deployment, Error> {
+    if request.json {
+        write(
+            out,
+            &format!(
+                "{:#}\n",
+                json!({ "status": "approval_required", "environment": environment, "approvals": approvals })
+            ),
+        )?;
+        return Err(Error::Approval(message, approvals));
+    }
+    let id = crate::grants::wait(
+        &target.client,
+        &target.tenant,
+        (&target.app.name, environment),
+        &approvals,
+        out,
+    )
+    .await?;
+    target
+        .client
+        .call(Method::GET, &format!("{base}/{id}"), None::<&()>)
+        .await
+}
+
 /// `opngw deploy`.
+#[allow(clippy::too_many_lines)] // push, start (or wait for approval), follow, report
 pub(crate) async fn deploy(
     mut target: Target,
     request: &Request<'_>,
@@ -289,6 +325,17 @@ pub(crate) async fn deploy(
                 "{} was not deployed: fix the errors above",
                 target.app.name
             )));
+        }
+        // Management access waits for a person (opngw ADR-0138).
+        Err(Error::Approval(message, approvals)) => {
+            approved(
+                &target,
+                request,
+                (&environment, &base),
+                (message, approvals),
+                out,
+            )
+            .await?
         }
         other => other?,
     };

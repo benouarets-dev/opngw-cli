@@ -160,7 +160,11 @@ async fn read(client: &Client, tenant: &str, id: &str) -> Result<Application, Er
 }
 
 /// Resolves `--app <name|id>`.
-async fn resolve(client: &Client, tenant: &str, app: &str) -> Result<Application, Error> {
+pub(crate) async fn resolve(
+    client: &Client,
+    tenant: &str,
+    app: &str,
+) -> Result<Application, Error> {
     let id = if is_id(app) {
         app.to_owned()
     } else {

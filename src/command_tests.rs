@@ -1127,3 +1127,238 @@ async fn email_sending_domains_and_messages() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+const GRANT: &str = "0b0c3c1e-6a43-4c37-9a6e-2f1d1f5e9a10";
+
+/// A grant of management access (opngw ADR-0138): `pending` with a request, `approved` with the
+/// deployment `d2` the approval started, or `denied`.
+fn grant(status: &str) -> serde_json::Value {
+    let request = (status == "pending").then(|| {
+        json!({
+            "scopes": ["people:manage", "people:read"], "directory": "auth", "realm_id": "r1",
+            "realm_name": "Crm", "code": "ABCD-EFGH",
+            "approval_url": "https://console.example.com/grants?code=ABCD-EFGH",
+            "requested_by": null, "requested_at": "2026-12-05T10:00:00Z", "waiting_deployment": true,
+        })
+    });
+    let approved = status == "approved";
+    json!({
+        "id": GRANT, "tenant_id": "t1", "application_id": "a1", "application": "shop",
+        "environment": "production", "resource": "mgmt",
+        "status": if status == "denied" { "denied" } else { status },
+        "scopes": if approved { json!(["people:manage", "people:read"]) } else { json!([]) },
+        "directory": approved.then_some("auth"), "realm_id": null,
+        "realm_name": approved.then_some("Crm"),
+        "approved_by": null, "approved_at": approved.then_some("2026-12-05T10:01:00Z"),
+        "request": request,
+        "denied_by": null, "denied_at": (status == "denied").then_some("2026-12-05T10:01:00Z"),
+        "resumed_deployment": approved.then_some("d2"), "resume_error": null,
+        "token_created_at": null, "last_used_at": null, "created_at": "2026-12-05T10:00:00Z",
+    })
+}
+
+/// The fake API of `shop` whose deployment waits for approval; the grant is decided with
+/// `decision` after two polls, and the deployment `d2` the approval started succeeds.
+fn approval_api(decision: &'static str) -> Fake {
+    let polls = Arc::new(AtomicUsize::new(0));
+    let deployment = Arc::new(AtomicUsize::new(0));
+    Fake::start(move |seen: &Seen| {
+        let ok = |body: String| (200, body);
+        let grant_path = format!("/tenants/t1/grants/{GRANT}");
+        match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/me") => ok(me()),
+            ("GET", "/tenants/t1/applications?q=shop&limit=200") => {
+                ok(json!({ "applications": [{ "id": "a1", "name": "shop" }], "total": 1 }).to_string())
+            }
+            ("GET", "/tenants/t1/applications/a1") => ok(application("version: 1\nname: shop\n")),
+            ("POST", "/tenants/t1/applications/a1/deployments") => (
+                422,
+                json!({
+                    "error": "approval_required",
+                    "message": "resources.mgmt: shop (production) requests people:manage, people:read in user directory Crm; approve at https://console.example.com/grants?code=ABCD-EFGH (code ABCD-EFGH)\nthe deployment starts once a person of the tenant approves",
+                    "diagnostics": { "approvals": [{
+                        "grant": GRANT,
+                        "code": "ABCD-EFGH",
+                        "url": "https://console.example.com/grants?code=ABCD-EFGH",
+                        "summary": "resources.mgmt: shop (production) requests people:manage, people:read in user directory Crm; approve at https://console.example.com/grants?code=ABCD-EFGH (code ABCD-EFGH)",
+                    }]},
+                })
+                .to_string(),
+            ),
+            ("GET", path) if path == grant_path => {
+                let n = polls.fetch_add(1, Ordering::SeqCst);
+                ok(grant(if n < 2 { "pending" } else { decision }).to_string())
+            }
+            ("GET", "/grant-codes/ABCD-EFGH") => ok(grant("pending").to_string()),
+            ("GET", "/grant-codes/ZZZZ-ZZZZ") => (
+                404,
+                json!({ "error": "not_found", "message": "not found" }).to_string(),
+            ),
+            (
+                "GET",
+                "/tenants/t1/grants?status=pending&offset=0&limit=200"
+                | "/tenants/t1/grants?status=pending&application=a1&offset=0&limit=200",
+            ) => {
+                ok(json!({ "grants": [grant("pending")], "total": 1 }).to_string())
+            }
+            ("POST", path) if path == format!("{grant_path}/approve") => {
+                ok(grant("approved").to_string())
+            }
+            ("POST", path) if path == format!("{grant_path}/deny") => ok(grant("denied").to_string()),
+            ("POST", path) if path == format!("{grant_path}/rotate") => ok(json!({
+                "grant": grant("approved"), "deployment": "d3", "deployment_error": null,
+            })
+            .to_string()),
+            ("DELETE", path) if path == grant_path => (204, String::new()),
+            ("GET", "/tenants/t1/applications/a1/deployments/d2") => {
+                let n = deployment.fetch_add(1, Ordering::SeqCst);
+                ok(json!({
+                    "id": "d2",
+                    "environment": "production",
+                    "status": if n < 2 { "building" } else { "succeeded" },
+                })
+                .to_string())
+            }
+            ("GET", "/tenants/t1/managed-routes") => ok(json!([
+                { "application_id": "a1", "environment": "production", "host": "shop.example.com", "prefix": "/" },
+            ])
+            .to_string()),
+            _ => (
+                404,
+                json!({ "error": "not_found", "message": format!("unexpected {} {}", seen.method, seen.path) })
+                    .to_string(),
+            ),
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_deployment_waits_for_approval_and_follows_the_one_it_started() {
+    let fake = approval_api("approved");
+    let dir = temp("approval");
+    let config = logged_in(&dir, &fake.url);
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["deploy", "--app", "shop", "--prod", "--wait"],
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        text,
+        "Deploying shop to production needs approval:\n  resources.mgmt: shop (production) \
+         requests people:manage, people:read in user directory Crm\n  Open \
+         https://console.example.com/grants?code=ABCD-EFGH\n  and approve the code ABCD-EFGH \
+         (or run `opngw grants approve ABCD-EFGH`).\nWaiting for approval…\nApproved.\n\
+         Deploying shop to production (deployment d2)…\n  building\n  succeeded\nReady.\n  \
+         https://shop.example.com/\n"
+    );
+    // Only one deployment was asked for: the approval started the one that was followed.
+    let posts = fake
+        .requests()
+        .iter()
+        .filter(|r| r.starts_with("POST"))
+        .count();
+    assert_eq!(posts, 1, "{:?}", fake.requests());
+
+    // With --json nothing waits: the approvals are the answer, and the command fails.
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["deploy", "--app", "shop", "--prod", "--json"],
+    )
+    .await;
+    assert!(
+        matches!(&result, Err(Error::Approval(m, a)) if m.contains("once a person") && a.len() == 1),
+        "{result:?}"
+    );
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(answer["status"], "approval_required");
+    assert_eq!(answer["approvals"][0]["code"], "ABCD-EFGH");
+    assert_eq!(answer["approvals"][0]["grant"], GRANT);
+
+    // A denial ends the wait.
+    let fake = approval_api("denied");
+    let config = logged_in(&dir, &fake.url);
+    let (result, text) = opngw(&config, &dir, &["deploy", "--app", "shop", "--prod"]).await;
+    assert!(
+        matches!(&result, Err(Error::Invalid(m)) if m == "the request of resources.mgmt of shop (production) was denied; nothing was deployed"),
+        "{result:?}"
+    );
+    assert!(text.ends_with("Waiting for approval…\n"), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn grants_are_listed_and_approved_by_code() {
+    let fake = approval_api("approved");
+    let dir = temp("grants");
+    let config = logged_in(&dir, &fake.url);
+
+    let (result, text) = opngw(&config, &dir, &["grants", "ls"]).await;
+    result.unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[0].starts_with("ID  ") && lines[0].ends_with("CODE       SCOPES"),
+        "{text}"
+    );
+    assert!(
+        lines[1].starts_with(GRANT)
+            && lines[1].ends_with(
+                "shop         production   mgmt      pending  ABCD-EFGH  people:manage, people:read in user directory Crm"
+            ),
+        "{text}"
+    );
+    let (result, text) = opngw(&config, &dir, &["grants", "ls", "--app", "shop", "--json"]).await;
+    result.unwrap();
+    let page: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(page["grants"][0]["request"]["code"], "ABCD-EFGH");
+
+    let (result, text) = opngw(&config, &dir, &["grants", "approve", "ABCD-EFGH"]).await;
+    result.unwrap();
+    assert_eq!(
+        text,
+        "Approved resources.mgmt of shop (production): people:manage, people:read in user \
+         directory Crm.\nThe waiting deployment started (deployment d2); follow it with `opngw \
+         logs --build --follow --env production --app shop`.\n"
+    );
+    let (result, _) = opngw(&config, &dir, &["grants", "approve", "ZZZZ-ZZZZ"]).await;
+    assert!(
+        matches!(&result, Err(Error::Usage(m)) if m.contains("no pending request has the code ZZZZ-ZZZZ")),
+        "{result:?}"
+    );
+
+    // Revoking asks unless --yes.
+    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        let (result, _) = opngw(&config, &dir, &["grants", "revoke", GRANT]).await;
+        assert!(
+            matches!(&result, Err(Error::Usage(m)) if m.contains("--yes")),
+            "{result:?}"
+        );
+    }
+    let (result, text) = opngw(&config, &dir, &["grants", "revoke", GRANT, "--yes"]).await;
+    result.unwrap();
+    assert!(
+        text.starts_with("Revoked resources.mgmt of shop (production)"),
+        "{text}"
+    );
+    let (result, text) = opngw(&config, &dir, &["grants", "rotate", GRANT, "-y"]).await;
+    result.unwrap();
+    assert!(
+        text.contains("Deployment d3 injects the new token."),
+        "{text}"
+    );
+    let (result, _) = opngw(&config, &dir, &["grants", "rotate", "ABCD-EFGH", "-y"]).await;
+    assert!(
+        matches!(&result, Err(Error::Usage(m)) if m.contains("not a grant id")),
+        "{result:?}"
+    );
+    assert!(
+        fake.requests()
+            .iter()
+            .any(|r| r == "GET /grant-codes/ABCD-EFGH"),
+        "{:?}",
+        fake.requests()
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

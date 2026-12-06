@@ -278,6 +278,37 @@ fn context(root: &Path, component: &Component) -> PathBuf {
     }
 }
 
+/// Management access (opngw ADR-0138) gets its token only in a deployment, after a person
+/// approved it: locally its values come from `.dev.vars` or `--var`, else a warning names them.
+fn management_access(manifest: &Manifest, values: &Values) -> Vec<String> {
+    use opngw_core::manifest::{MANAGEMENT_SECRET, MANAGEMENT_VARIABLES};
+    manifest
+        .resources
+        .iter()
+        .filter(|(_, spec)| spec.kind == ResourceKind::ManagementAccess)
+        .filter_map(|(name, _)| {
+            let missing: Vec<String> = MANAGEMENT_VARIABLES
+                .iter()
+                .chain([&MANAGEMENT_SECRET])
+                .map(|v| format!("{name}-{v}"))
+                .filter(|key| !values.vars.contains_key(key))
+                .collect();
+            (!missing.is_empty()).then(|| {
+                format!(
+                    "management access {name} has a token only when deployed; for local runs \
+                     add {} to {DEV_VARS} (your console's address, the tenant's id and a token \
+                     of your own)",
+                    missing
+                        .iter()
+                        .map(|k| format!("{k}=…"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+        })
+        .collect()
+}
+
 /// What runs each component, with its variables.
 #[allow(clippy::too_many_lines)] // the deployment's variable rules, then the runtime per kind
 pub(crate) fn plan(
@@ -302,7 +333,7 @@ pub(crate) fn plan(
     };
     let environment = environment.unwrap_or("dev").to_owned();
     let class_hosts = manifest.class_host_components();
-    let mut warnings = Vec::new();
+    let mut warnings = management_access(manifest, values);
     let mut units = Vec::new();
     for component in &manifest.components {
         if component.postgres {

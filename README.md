@@ -73,6 +73,8 @@ printf %s "$VALUE" | opngw env add smtp-password -e production
 opngw env pull                                      # variables into .env.local
 opngw deploy --prod --wait                          # stores a changed opngw.yaml first
 opngw logs --follow --since 1h
+opngw grants ls                                     # management access waiting for approval
+opngw grants approve ABCD-EFGH                      # the waiting deployment starts
 
 cd my-worker                                        # wrangler.jsonc, no opngw.yaml
 opngw translate                                     # the opngw.yaml it deploys with; writes nothing
@@ -105,6 +107,11 @@ opngw config apply -f opngw.yaml --deploy
 opngw deploy --app shop --prod --wait
 opngw audit export -o audit.jsonl
 ```
+
+A deployment whose `kind: management_access` resource asks for more than was approved (opngw
+ADR-0138) prints a link and a code and waits until a person approves it (in the console or with
+`opngw grants approve <code>`, which needs a login, not a token); with `--json` it prints the
+approvals and exits non-zero instead. Once approved, opngw starts the deployment itself.
 
 ## Development
 

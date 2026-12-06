@@ -335,9 +335,24 @@ pub(crate) fn http_client(
     Ok(HttpClient::builder(TokioExecutor::new()).build(connector))
 }
 
+/// A pending approval of a deployment (`422 approval_required`, opngw ADR-0138): the grant that
+/// waits, its code and the console page that approves it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub struct Approval {
+    /// Id of the grant.
+    pub grant: String,
+    /// `ABCD-EFGH`.
+    pub code: String,
+    /// `https://<console>/grants?code=ABCD-EFGH`.
+    pub url: String,
+    /// What is asked for, in one line.
+    pub summary: String,
+}
+
 /// The message of an error answer (`{"error": …, "message": …}`, or Cloudflare's envelope); a
 /// refused Wrangler configuration (`422 wrangler_unsupported`, opngw ADR-0122) keeps its
-/// diagnostics.
+/// diagnostics, a deployment waiting for approval (`422 approval_required`, opngw ADR-0138) its
+/// approvals.
 fn api_error(status: StatusCode, body: &[u8]) -> Error {
     #[derive(serde::Deserialize)]
     struct ErrorBody {
@@ -345,17 +360,64 @@ fn api_error(status: StatusCode, body: &[u8]) -> Error {
         error: String,
         message: String,
         #[serde(default)]
-        diagnostics: Vec<crate::wrangler::Diagnostic>,
+        diagnostics: serde_json::Value,
+    }
+    #[derive(serde::Deserialize)]
+    struct Approvals {
+        approvals: Vec<Approval>,
     }
     // Cloudflare's envelope of the email sending calls (opngw ADR-0117 §3).
     if let Some(message) = crate::email::envelope_error(body) {
         return Error::Api(status, message);
     }
-    match serde_json::from_slice::<ErrorBody>(body) {
-        Ok(b) if b.error == "wrangler_unsupported" && !b.diagnostics.is_empty() => {
-            Error::Wrangler(b.diagnostics)
+    let Ok(b) = serde_json::from_slice::<ErrorBody>(body) else {
+        return Error::Api(status, String::from_utf8_lossy(body).trim().to_owned());
+    };
+    match b.error.as_str() {
+        "wrangler_unsupported" => {
+            match serde_json::from_value::<Vec<crate::wrangler::Diagnostic>>(b.diagnostics) {
+                Ok(diagnostics) if !diagnostics.is_empty() => Error::Wrangler(diagnostics),
+                _ => Error::Api(status, b.message),
+            }
         }
-        Ok(b) => Error::Api(status, b.message),
-        Err(_) => Error::Api(status, String::from_utf8_lossy(body).trim().to_owned()),
+        "approval_required" => match serde_json::from_value::<Approvals>(b.diagnostics) {
+            Ok(a) if !a.approvals.is_empty() => Error::Approval(b.message, a.approvals),
+            _ => Error::Api(status, b.message),
+        },
+        _ => Error::Api(status, b.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_answers_keep_their_diagnostics() {
+        let approval = br#"{"error":"approval_required","message":"resources.mgmt: asks\nthe deployment starts once a person of the tenant approves","diagnostics":{"approvals":[{"grant":"g1","code":"ABCD-EFGH","url":"https://c/grants?code=ABCD-EFGH","summary":"resources.mgmt: asks"}]}}"#;
+        match api_error(StatusCode::UNPROCESSABLE_ENTITY, approval) {
+            Error::Approval(message, approvals) => {
+                assert!(message.starts_with("resources.mgmt: asks\n"), "{message}");
+                assert_eq!(approvals[0].code, "ABCD-EFGH");
+                assert_eq!(approvals[0].grant, "g1");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Diagnostics of another shape do not hide the message.
+        let odd =
+            br#"{"error":"wrangler_unsupported","message":"no","diagnostics":{"approvals":[]}}"#;
+        assert!(matches!(
+            api_error(StatusCode::UNPROCESSABLE_ENTITY, odd),
+            Error::Api(_, m) if m == "no"
+        ));
+        let plain = br#"{"error":"approval_required","message":"wait"}"#;
+        assert!(matches!(
+            api_error(StatusCode::UNPROCESSABLE_ENTITY, plain),
+            Error::Api(_, m) if m == "wait"
+        ));
+        assert!(matches!(
+            api_error(StatusCode::BAD_GATEWAY, b"bad gateway"),
+            Error::Api(_, m) if m == "bad gateway"
+        ));
     }
 }
