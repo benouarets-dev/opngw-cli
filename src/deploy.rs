@@ -46,9 +46,11 @@ pub(crate) struct Deployment {
 /// A warning of a deployment (`DeploymentWarning`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct Warning {
-    /// `routes_withheld`.
+    /// `routes_withheld`, or `directory_schema` (roles, groups or profile fields of the manifest
+    /// the deployment could not apply; the message names them).
     pub code: String,
-    /// `directory_unverified` or `directory_missing` for `routes_withheld`.
+    /// `directory_unverified` or `directory_missing` for `routes_withheld`; `managed_elsewhere`,
+    /// `differs` or `in_use` for `directory_schema`.
     #[serde(default)]
     pub reason: String,
     #[serde(default)]

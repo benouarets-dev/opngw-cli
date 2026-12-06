@@ -1306,4 +1306,39 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// Roles, groups and profile fields of a sign-in resource (opngw ADR-0076 addendum
+    /// "directory schema") are checked offline like the rest of the manifest.
+    #[tokio::test]
+    async fn validates_directory_schema_offline() {
+        let dir = std::env::temp_dir().join(format!("opngw-cli-schema-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("opngw.yaml");
+        let path = file.to_str().unwrap();
+        let manifest = |groups: &str| {
+            format!(
+                "version: 1\nname: shop\nresources:\n  auth:\n    kind: oidc\n    roles:\n      - {{ name: owner, permissions: [\"projects:write\"], manage_members: true }}\n    groups: [{groups}]\n    attributes:\n      - {{ key: seats, label: Seats, kind: integer }}\ncomponents:\n  web:\n    kind: application\n    preset: nextjs\n    routes:\n      - {{ host: shop.example.com, access: {{ public: true }} }}\n"
+            )
+        };
+        std::fs::write(&file, manifest("staff")).unwrap();
+        let mut out = Vec::new();
+        run(["opngw", "app", "validate", "-f", path], &mut out)
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("application shop is valid"), "{text}");
+
+        std::fs::write(&file, manifest("Staff")).unwrap();
+        let mut out = Vec::new();
+        let result = run(["opngw", "app", "validate", "-f", path], &mut out).await;
+        assert!(matches!(result, Err(Error::Invalid(_))));
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(&format!(
+                "{path}:8:14: resources.auth.groups[0]: a group name is a slug"
+            )),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
