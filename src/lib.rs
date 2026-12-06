@@ -52,6 +52,7 @@ pub mod client;
 mod command_tests;
 pub mod credential_helper;
 mod db;
+mod db_schema;
 mod deploy;
 mod dev;
 mod device;
@@ -287,7 +288,8 @@ enum Command {
     #[command(subcommand)]
     Storage(StorageCommand),
     /// Databases: SQLite read replicas by region, advisors and PostgreSQL query logs (opngw
-    /// ADR-0125).
+    /// ADR-0125), the structure and table editor (indexes, foreign keys, row level security,
+    /// policies; ADR-0126) and manual branches (ADR-0120).
     #[command(subcommand, visible_alias = "database")]
     Db(db::Command),
     /// Email Service: domain onboarding (opngw ADR-0133), sending domains and messages, like

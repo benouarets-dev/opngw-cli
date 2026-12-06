@@ -1,6 +1,7 @@
 //! `opngw db`: databases of the tenant (opngw ADR-0065, ADR-0068): SQLite databases with their
 //! read replicas by region (opngw ADR-0125 addendum), and the advisors and query logs of SQLite
-//! databases and PostgreSQL instances (opngw ADR-0125 addendum).
+//! databases and PostgreSQL instances (opngw ADR-0125 addendum); the structure, table editor
+//! statements and manual branches in [`crate::db_schema`].
 
 use std::io::Write;
 
@@ -8,6 +9,7 @@ use clap::Subcommand;
 use http::Method;
 use serde_json::{Value, json};
 
+use crate::db_schema::{BranchCommand, ForeignKeyCommand, IndexCommand, PolicyCommand, Target};
 use crate::{Client, Error};
 
 #[derive(Debug, Subcommand)]
@@ -81,10 +83,60 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The structure of a SQLite database, or with `--postgres` of a PostgreSQL schema: tables,
+    /// columns, indexes, foreign keys, row level security and policies.
+    Schema {
+        #[command(flatten)]
+        target: Target,
+        /// PostgreSQL schema (default public).
+        #[arg(long)]
+        schema: Option<String>,
+        /// Only this table.
+        #[arg(long)]
+        table: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create, rename (PostgreSQL) and drop indexes; `--dry-run` only shows the statement.
+    #[command(subcommand)]
+    Index(IndexCommand),
+    /// Add, change and drop foreign keys of a PostgreSQL instance.
+    #[command(subcommand)]
+    Fk(ForeignKeyCommand),
+    /// Turn row level security of a PostgreSQL table on or off (`--force` also for its owner).
+    #[command(group(clap::ArgGroup::new("state").required(true).args(["enable", "disable"])))]
+    Rls {
+        /// Instance id.
+        instance: String,
+        table: String,
+        #[arg(long)]
+        enable: bool,
+        #[arg(long)]
+        disable: bool,
+        #[arg(long, conflicts_with = "no_force")]
+        force: bool,
+        #[arg(long)]
+        no_force: bool,
+        #[arg(long, default_value = "public")]
+        schema: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Create, change and drop row level security policies of a PostgreSQL instance.
+    #[command(subcommand)]
+    Policy(PolicyCommand),
+    /// Manual branches of an application's database, without a preview.
+    #[command(subcommand)]
+    Branch(BranchCommand),
+    /// The regions of the database nodes (for `replication --regions`).
+    Regions {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Percent-encodes everything but unreserved characters (RFC 3986).
-fn enc(text: &str) -> String {
+pub(crate) fn enc(text: &str) -> String {
     text.bytes()
         .map(|b| {
             if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
@@ -96,11 +148,11 @@ fn enc(text: &str) -> String {
         .collect()
 }
 
-fn line(out: &mut dyn Write, text: &str) -> Result<(), Error> {
+pub(crate) fn line(out: &mut dyn Write, text: &str) -> Result<(), Error> {
     writeln!(out, "{text}").map_err(|e| Error::Io("output".into(), e))
 }
 
-fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
+pub(crate) fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("")
 }
 
@@ -116,7 +168,11 @@ fn is_uuid(text: &str) -> bool {
 }
 
 /// The id of the SQLite database `database` (a name or an id).
-async fn database_id(client: &Client, tenant: &str, database: &str) -> Result<String, Error> {
+pub(crate) async fn database_id(
+    client: &Client,
+    tenant: &str,
+    database: &str,
+) -> Result<String, Error> {
     if is_uuid(database) {
         return Ok(database.to_owned());
     }
@@ -161,6 +217,49 @@ pub(crate) async fn run(
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     match command {
+        Command::Schema {
+            target,
+            schema,
+            table,
+            json,
+        } => {
+            crate::db_schema::schema(
+                client,
+                tenant,
+                (&target, schema.as_deref(), table.as_deref(), json),
+                out,
+            )
+            .await
+        }
+        Command::Index(command) => crate::db_schema::index(client, tenant, command, out).await,
+        Command::Fk(command) => crate::db_schema::foreign_key(client, tenant, command, out).await,
+        Command::Rls {
+            instance,
+            table,
+            enable,
+            disable: _,
+            force,
+            no_force,
+            schema,
+            dry_run,
+        } => {
+            let forced = match (force, no_force) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            };
+            crate::db_schema::row_security(
+                client,
+                tenant,
+                (&instance, &table, &schema),
+                (enable, forced, dry_run),
+                out,
+            )
+            .await
+        }
+        Command::Policy(command) => crate::db_schema::policy(client, tenant, command, out).await,
+        Command::Branch(command) => crate::db_schema::branch(client, tenant, command, out).await,
+        Command::Regions { json } => crate::db_schema::regions(client, tenant, json, out).await,
         Command::Ls { postgres, json } => {
             let (path, key) = if postgres {
                 (format!("/tenants/{tenant}/postgres?limit=200"), "instances")

@@ -1588,3 +1588,277 @@ async fn databases_replicas_advisors_and_query_logs() {
     let (result, _) = opngw(&config, &dir, &["db", "replicas", "missing"]).await;
     assert!(result.is_err());
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one scenario
+async fn database_schema_table_editor_branches_and_regions() {
+    const ID: &str = "0192f000-0000-7000-8000-000000000002";
+    let change = |sql: &str, applied: bool| {
+        json!({ "sql": sql, "statements": [sql.trim_end_matches(';')], "dry_run": !applied,
+                "applied": applied, "duration_ms": if applied { json!(1.5) } else { serde_json::Value::Null } })
+        .to_string()
+    };
+    let fake = Fake::start(move |seen: &Seen| {
+        match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/me") => (200, me()),
+            ("GET", "/tenants/t1/databases?q=shop&limit=200") => (
+                200,
+                json!({ "databases": [{ "id": ID, "name": "shop" }], "total": 1 }).to_string(),
+            ),
+            ("GET", "/tenants/t1/postgres/pg-1/editor/schema?table=posts") => (
+                200,
+                json!({ "engine": "postgres", "schema": "public", "truncated": false,
+                "roles": { "owner": "shop_owner", "app": "shop_app" },
+                "tables": [{ "schema": "public", "name": "posts", "kind": "table",
+                  "columns": [{ "name": "id", "type": "integer", "nullable": false,
+                    "default": null, "primary_key": true }],
+                  "indexes": [{ "name": "posts_live", "columns": ["author_id", null],
+                    "unique": false, "primary": false, "predicate": "live" }],
+                  "foreign_keys": [{ "name": "posts_author", "columns": ["author_id"],
+                    "references": { "schema": "public", "table": "users", "columns": ["id"] },
+                    "on_delete": "cascade", "on_update": "no_action" }],
+                  "row_security": { "enabled": true, "forced": false },
+                  "policies": [{ "name": "read", "command": "select", "permissive": true,
+                    "roles": ["public"], "using": "live", "with_check": null }] }] })
+                .to_string(),
+            ),
+            ("POST", path) if path == format!("/tenants/t1/databases/{ID}/editor/indexes") => (
+                200,
+                change(r#"CREATE INDEX "posts_slug_idx" ON "posts" ("slug");"#, false),
+            ),
+            ("DELETE", "/tenants/t1/postgres/pg-1/editor/indexes/public/old?dry_run=true") => {
+                (200, change(r#"DROP INDEX "public"."old";"#, false))
+            }
+            ("POST", "/tenants/t1/postgres/pg-1/editor/foreign-keys") => {
+                (200, change("ALTER TABLE x ADD CONSTRAINT y;", true))
+            }
+            ("PUT", "/tenants/t1/postgres/pg-1/editor/tables/public/posts/row-security") => {
+                (200, change("ALTER TABLE x ENABLE ROW LEVEL SECURITY;", true))
+            }
+            ("POST", "/tenants/t1/postgres/pg-1/editor/policies") => {
+                (200, change("CREATE POLICY p;", true))
+            }
+            ("PATCH", "/tenants/t1/postgres/pg-1/editor/policies/public/posts/read") => {
+                (200, change("ALTER POLICY p;", true))
+            }
+            ("POST", "/tenants/t1/postgres/pg-1/branches") => (
+                201,
+                json!({ "name": "feature", "kind": "postgres", "mode": "copy",
+                "status": "pending", "postgres_instance": "pg-2", "created_at": "2026-12-06T10:00:00Z" })
+                .to_string(),
+            ),
+            ("GET", path) if path == format!("/tenants/t1/databases/{ID}/branches") => (
+                200,
+                json!({ "branches": [{ "name": "feature", "kind": "sqlite", "mode": "schema",
+                "status": "ready", "database_id": "db-2", "created_at": "2026-12-06T10:00:00Z" }] })
+                .to_string(),
+            ),
+            ("DELETE", path) if path == format!("/tenants/t1/databases/{ID}/branches/feature") => {
+                (204, String::new())
+            }
+            ("GET", "/tenants/t1/databases/regions") => (
+                200,
+                json!({ "regions": [{ "region": "eu", "nodes": 2 }, { "region": "us", "nodes": 1 }],
+                "default_region": "eu", "nodes_without_region": 1 })
+                .to_string(),
+            ),
+            _ => (
+                404,
+                json!({ "error": "not_found", "message": "not found" }).to_string(),
+            ),
+        }
+    });
+    let dir = temp("dbschema");
+    let config = logged_in(&dir, &fake.url);
+    let body = |key: &str| {
+        let text = fake
+            .body(key)
+            .unwrap_or_else(|| panic!("no {key}: {:?}", fake.requests()));
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["db", "schema", "pg-1", "--postgres", "--table", "posts"],
+    )
+    .await;
+    result.unwrap();
+    for part in [
+        "roles: owner shop_owner, app shop_app",
+        "public.posts (table)  [row level security]",
+        "PRIMARY KEY NOT NULL",
+        "index posts_live (author_id, (expression)) WHERE live",
+        "fk posts_author(author_id) -> public.users(id) on delete cascade",
+        "policy \"read\" select to public using live",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "db",
+            "index",
+            "create",
+            "shop",
+            "--table",
+            "posts",
+            "--columns",
+            "slug",
+            "--dry-run",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.contains("CREATE INDEX") && text.contains("dry run"),
+        "{text}"
+    );
+    let index = body(&format!("POST /tenants/t1/databases/{ID}/editor/indexes"));
+    assert_eq!(index["columns"], json!(["slug"]));
+    assert_eq!(index["dry_run"], true);
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "db",
+            "index",
+            "drop",
+            "pg-1",
+            "old",
+            "--postgres",
+            "--dry-run",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(text.contains("DROP INDEX"), "{text}");
+
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "db",
+            "fk",
+            "add",
+            "pg-1",
+            "--table",
+            "posts",
+            "--columns",
+            "author_id",
+            "--references",
+            "users",
+            "--on-delete",
+            "cascade",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(text.contains("-- applied (1.5 ms)"), "{text}");
+    let key = body("POST /tenants/t1/postgres/pg-1/editor/foreign-keys");
+    assert_eq!(key["references"]["table"], "users");
+    assert_eq!(key["references"]["columns"], json!([]));
+    assert_eq!(key["on_delete"], "cascade");
+    assert_eq!(key["schema"], "public");
+
+    let (result, _) = opngw(&config, &dir, &["db", "rls", "pg-1", "posts"]).await;
+    assert!(result.is_err(), "--enable or --disable is required");
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &["db", "rls", "pg-1", "posts", "--enable", "--force"],
+    )
+    .await;
+    result.unwrap();
+    let rls = body("PUT /tenants/t1/postgres/pg-1/editor/tables/public/posts/row-security");
+    assert_eq!(
+        (rls["enabled"].clone(), rls["forced"].clone()),
+        (json!(true), json!(true))
+    );
+
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &[
+            "db",
+            "policy",
+            "create",
+            "pg-1",
+            "--table",
+            "posts",
+            "--name",
+            "read",
+            "--command",
+            "select",
+            "--roles",
+            "shop_app",
+            "--using",
+            "live",
+        ],
+    )
+    .await;
+    result.unwrap();
+    let created = body("POST /tenants/t1/postgres/pg-1/editor/policies");
+    assert_eq!(created["roles"], json!(["shop_app"]));
+    assert_eq!(created["permissive"], true);
+    assert_eq!(created["using"], "live");
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &[
+            "db",
+            "policy",
+            "alter",
+            "pg-1",
+            "posts",
+            "read",
+            "--rename",
+            "read-live",
+        ],
+    )
+    .await;
+    result.unwrap();
+    let altered = body("PATCH /tenants/t1/postgres/pg-1/editor/policies/public/posts/read");
+    assert_eq!(altered["name"], "read-live");
+    assert_eq!(altered["roles"], serde_json::Value::Null);
+
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "db",
+            "branch",
+            "create",
+            "pg-1",
+            "feature",
+            "--postgres",
+            "--mode",
+            "copy",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(text.contains("feature\tcopy\tpending\tpg-2"), "{text}");
+    assert_eq!(
+        body("POST /tenants/t1/postgres/pg-1/branches"),
+        json!({ "name": "feature", "mode": "copy" })
+    );
+    let (result, text) = opngw(&config, &dir, &["db", "branch", "ls", "shop"]).await;
+    result.unwrap();
+    assert!(text.contains("feature\tschema\tready\tdb-2"), "{text}");
+    let (result, text) = opngw(&config, &dir, &["db", "branch", "rm", "shop", "feature"]).await;
+    result.unwrap();
+    assert!(text.contains("removed branch feature"), "{text}");
+
+    let (result, text) = opngw(&config, &dir, &["db", "regions"]).await;
+    result.unwrap();
+    assert!(
+        text.contains("eu\t2 nodes\t(default primary)")
+            && text.contains("us\t1 nodes")
+            && text.contains("(no region)\t1 nodes"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
