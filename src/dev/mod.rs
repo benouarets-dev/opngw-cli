@@ -74,7 +74,7 @@ pub(crate) struct Args {
     #[arg(long)]
     pub remote: bool,
     /// The environment --remote uses (default: --env, else the manifest's first environment
-    /// other than production).
+    /// other than production); production only when named here.
     #[arg(long, requires = "remote", value_name = "ENV")]
     pub remote_env: Option<String>,
     /// Application name or id for --remote instead of the link.
@@ -250,11 +250,19 @@ async fn connect_remote(
                     .into(),
             )
         })?;
+    // production only when --remote-env names it (never through --env or a default).
+    let allow_production = args.remote_env.as_deref() == Some("production");
+    if environment == "production" && !allow_production {
+        return Err(Error::Usage(
+            "--remote uses production only when --remote-env production names it".into(),
+        ));
+    }
     let base = format!("{}/environments/{environment}/bindings", target.base());
     Ok(remote::Remote {
         client: target.client,
         base,
         environment,
+        allow_production,
     })
 }
 
