@@ -1862,3 +1862,79 @@ async fn database_schema_table_editor_branches_and_regions() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn app_metrics_print_components_and_busy_steps() {
+    let stats = |requests: u64, errors: u64, p50: Option<f64>| {
+        json!({
+            "requests": requests, "status_2xx": requests - errors, "status_3xx": 0,
+            "status_4xx": 0, "status_5xx": errors, "mean_ms": p50,
+            "p50_ms": p50, "p95_ms": p50.map(|v| v * 2.0), "p99_ms": p50.map(|v| v * 3.0),
+        })
+    };
+    let answer = json!({
+        "environment": "production",
+        "deployment": "d1",
+        "components": [],
+        "scale": null,
+        "requests": {
+            "from": "2026-12-06T10:00:00Z", "to": "2026-12-06T10:02:00Z", "step": 60,
+            "resolution": 60,
+            "total": stats(12, 2, Some(4.0)),
+            "components": [
+                { "component": "api", "requests": 10, "status_2xx": 10, "status_3xx": 0,
+                  "status_4xx": 0, "status_5xx": 0, "mean_ms": 3.0, "p50_ms": 3.0, "p95_ms": 6.0, "p99_ms": 9.0 },
+                { "component": "web", "requests": 2, "status_2xx": 0, "status_3xx": 0,
+                  "status_4xx": 0, "status_5xx": 2, "mean_ms": 40.0, "p50_ms": 40.0, "p95_ms": 48.0, "p99_ms": 49.6 },
+            ],
+            "points": [
+                { "at": "2026-12-06T10:00:00Z", "requests": 0, "status_2xx": 0, "status_3xx": 0,
+                  "status_4xx": 0, "status_5xx": 0, "mean_ms": null, "p50_ms": null, "p95_ms": null, "p99_ms": null },
+                { "at": "2026-12-06T10:01:00Z", "requests": 12, "status_2xx": 10, "status_3xx": 0,
+                  "status_4xx": 0, "status_5xx": 2, "mean_ms": 4.0, "p50_ms": 4.0, "p95_ms": 8.0, "p99_ms": 12.0 },
+            ],
+        },
+    });
+    let fake = Fake::start(move |seen: &Seen| {
+        match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/me") => (200, me()),
+        ("GET", "/tenants/t1/applications?q=shop&limit=200") => (
+            200,
+            json!({ "applications": [{ "id": "a1", "name": "shop" }], "total": 1 }).to_string(),
+        ),
+        ("GET", "/tenants/t1/applications/a1/metrics?environment=production&step=1m") => {
+            (200, answer.to_string())
+        }
+        _ => (
+            404,
+            json!({ "error": "not_found", "message": format!("unexpected {} {}", seen.method, seen.path) })
+                .to_string(),
+        ),
+    }
+    });
+    let dir = temp("metrics");
+    let config = logged_in(&dir, &fake.url);
+    let (result, text) = opngw(&config, &dir, &["app", "metrics", "shop", "--step", "1m"]).await;
+    result.unwrap();
+    assert_eq!(
+        text,
+        "shop (production), 2026-12-06T10:00:00Z to 2026-12-06T10:02:00Z, step 1m\n\n\
+         COMPONENT  REQUESTS  2XX  3XX  4XX  5XX  P50 MS  P95 MS  P99 MS\n\
+         api        10        10   0    0    0    3.0     6.0     9.0\n\
+         web        2         0    0    0    2    40.0    48.0    49.6\n\
+         total      12        10   0    0    2    4.0     8.0     12.0\n\
+         \n\
+         TIME                  REQUESTS  4XX  5XX  P50 MS  P95 MS  P99 MS\n\
+         2026-12-06T10:01:00Z  12        0    2    4.0     8.0     12.0\n"
+    );
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["app", "metrics", "shop", "--step", "1m", "--json"],
+    )
+    .await;
+    result.unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["total"]["requests"], 12);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -62,6 +62,7 @@ mod environments;
 mod grants;
 mod login;
 mod logs;
+mod metrics;
 pub mod node;
 mod profile;
 mod project;
@@ -517,6 +518,34 @@ pub(crate) enum AppCommand {
         /// Follow the deployment until it is live (exit 1 if it fails).
         #[arg(long)]
         wait: bool,
+    },
+    /// Requests, status classes and latency (p50/p95/p99) of an environment's routed components
+    /// as the gateways count them: per component, then per step.
+    Metrics {
+        /// Application name.
+        application: String,
+        /// Environment from the manifest, or a preview such as `pr-12`.
+        #[arg(short, long, default_value = "production")]
+        environment: String,
+        /// How far back from now, e.g. `30m`, `6h`, `7d` (default: 1h).
+        #[arg(long, conflicts_with = "from")]
+        since: Option<String>,
+        /// Start as RFC 3339 or Unix seconds.
+        #[arg(long)]
+        from: Option<String>,
+        /// End as RFC 3339 or Unix seconds (default: now).
+        #[arg(long)]
+        to: Option<String>,
+        /// Time per step: seconds or `30s`, `5m`, `1h`, `1d` (rounded up to a minute, or to an
+        /// hour for ranges older than 2 days).
+        #[arg(long)]
+        step: Option<String>,
+        /// Only this component.
+        #[arg(long)]
+        component: Option<String>,
+        /// Print the metrics as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
