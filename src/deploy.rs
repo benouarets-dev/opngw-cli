@@ -478,8 +478,22 @@ pub(crate) async fn follow(
     let mut logs: BTreeMap<String, String> = BTreeMap::new();
     let mut builds: BTreeMap<String, String> = BTreeMap::new();
     let mut containers: BTreeMap<(String, u32), String> = BTreeMap::new();
+    let mut failures = 0;
     loop {
-        let current: Deployment = client.call(Method::GET, path, None::<&()>).await?;
+        let current: Deployment = match client.call(Method::GET, path, None::<&()>).await {
+            Ok(current) => {
+                failures = 0;
+                current
+            }
+            // The deployment goes on without us: a busy control plane or a dropped connection
+            // is retried for a while instead of ending the wait.
+            Err(err) if transient(&err) && failures < RETRIES => {
+                failures += 1;
+                tokio::time::sleep(POLL).await;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let mut text = String::new();
         if current.status != status {
             let _ = writeln!(text, "  {}", current.status.replace('_', " "));
@@ -540,9 +554,30 @@ pub(crate) async fn follow(
     }
 }
 
+/// Consecutive failed polls `follow` retries before it gives up.
+const RETRIES: u32 = 20;
+
+/// Errors worth another poll: the control plane is busy or unreachable for a moment.
+fn transient(err: &Error) -> bool {
+    match err {
+        Error::Http(_) => true,
+        Error::Api(status, _) => status.is_server_error(),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_and_unreachable_control_planes_are_retried() {
+        assert!(transient(&Error::Http("connection reset".into())));
+        assert!(transient(&Error::Api(StatusCode::SERVICE_UNAVAILABLE, "busy".into())));
+        assert!(transient(&Error::Api(StatusCode::INTERNAL_SERVER_ERROR, "internal".into())));
+        assert!(!transient(&Error::Api(StatusCode::NOT_FOUND, "not found".into())));
+        assert!(!transient(&Error::Invalid("x".into())));
+    }
 
     #[test]
     fn environments_default_to_the_first() {
