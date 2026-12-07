@@ -2357,7 +2357,8 @@ async fn app_connect_is_refused_to_tokens() {
 
 #[tokio::test]
 async fn org_create_derives_the_slug_and_explains_refusals() {
-    let fake = Fake::start(|seen: &Seen| match (seen.method.as_str(), seen.path.as_str()) {
+    let fake = Fake::start(|seen: &Seen| {
+        match (seen.method.as_str(), seen.path.as_str()) {
         ("POST", "/organizations") if seen.body.contains("\"taken\"") => (
             409,
             json!({ "error": "conflict", "message": "already exists" }).to_string(),
@@ -2375,6 +2376,7 @@ async fn org_create_derives_the_slug_and_explains_refusals() {
             404,
             json!({ "error": "not_found", "message": "not found" }).to_string(),
         ),
+    }
     });
     let dir = temp("org-create");
     let config = logged_in(&dir, &fake.url);
@@ -2394,8 +2396,18 @@ async fn org_create_derives_the_slug_and_explains_refusals() {
     assert!(text.contains("\"id\": \"o9\""), "{text}");
 
     let (result, _) = opngw(&config, &dir, &["org", "create", "Acme", "--slug", "taken"]).await;
-    assert!(result.unwrap_err().to_string().contains("choose another with --slug"));
-    let (result, _) = opngw(&config, &dir, &["org", "create", "Acme", "--slug", "closed"]).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("choose another with --slug")
+    );
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &["org", "create", "Acme", "--slug", "closed"],
+    )
+    .await;
     assert!(result.unwrap_err().to_string().contains("platform console"));
     std::fs::remove_dir_all(&dir).unwrap();
 }

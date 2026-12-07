@@ -184,8 +184,8 @@ async fn create(
         .await
         .map_err(|e| refused(e, &slug))?;
     if json {
-        let text = serde_json::to_string_pretty(&created)
-            .map_err(|e| Error::Document(e.to_string()))?;
+        let text =
+            serde_json::to_string_pretty(&created).map_err(|e| Error::Document(e.to_string()))?;
         return write(out, &format!("{text}\n"));
     }
     let id = created["id"].as_str().unwrap_or_default();
@@ -205,7 +205,12 @@ fn slug_of(name: &str) -> String {
             slug.push('-');
         }
     }
-    slug.trim_end_matches('-').chars().take(63).collect::<String>().trim_end_matches('-').to_owned()
+    slug.trim_end_matches('-')
+        .chars()
+        .take(63)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_owned()
 }
 
 /// Why the control plane did not create the organization, and what to do.
@@ -214,7 +219,9 @@ fn refused(error: Error, slug: &str) -> Error {
         return error;
     };
     let hint = match status {
-        StatusCode::FORBIDDEN if message.contains("organization_limit") || message.contains("per person") => {
+        StatusCode::FORBIDDEN
+            if message.contains("organization_limit") || message.contains("per person") =>
+        {
             "you own as many organizations as this installation allows".to_owned()
         }
         StatusCode::FORBIDDEN => "this installation does not let people create organizations; \
