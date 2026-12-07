@@ -165,6 +165,33 @@ pub(crate) async fn run(
             )
             .await
         }
+        AppCommand::Metrics {
+            application,
+            environment,
+            since,
+            from,
+            to,
+            step,
+            component,
+            json,
+        } => {
+            let range = crate::metrics::Range {
+                since: since.as_deref(),
+                from: from.as_deref(),
+                to: to.as_deref(),
+                step: step.as_deref(),
+                component: component.as_deref(),
+            };
+            crate::metrics::metrics(
+                client,
+                tenant,
+                (&application, &environment),
+                &range,
+                json,
+                out,
+            )
+            .await
+        }
         AppCommand::Validate { .. } => unreachable!("validated offline"),
     }
 }
