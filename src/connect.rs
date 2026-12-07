@@ -21,7 +21,7 @@ struct Pairing {
 
 /// Where a pairing stands after the scan (`GET /me/app-pairings/{id}`).
 #[derive(Debug, Deserialize)]
-struct Status {
+struct Progress {
     status: String,
     number: Option<i64>,
     device_name: Option<String>,
@@ -74,7 +74,7 @@ async fn follow(client: &Client, id: &str, name: &str, out: &mut dyn Write) -> R
     let mut shown = false;
     loop {
         tokio::time::sleep(POLL).await;
-        let status: Status = client.call(Method::GET, &path, None::<&()>).await?;
+        let status: Progress = client.call(Method::GET, &path, None::<&()>).await?;
         let device = status.device_name.as_deref().unwrap_or("the phone");
         match status.status.as_str() {
             "scanned" if !shown => {
