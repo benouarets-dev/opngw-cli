@@ -21,6 +21,7 @@
 //! opngw deploy --prod --wait                     # pushes a changed opngw.yaml first
 //! opngw grants ls                                # management access waiting for approval
 //! opngw grants approve ABCD-EFGH                 # the waiting deployment starts
+//! opngw org delete acme --cascade                # asks to type the slug; --yes in scripts
 //! opngw translate                                # opngw.yaml of a Workers project (wrangler.jsonc)
 //! opngw logs --follow --since 1h
 //! opngw logs --build
@@ -64,6 +65,7 @@ mod login;
 mod logs;
 mod metrics;
 pub mod node;
+mod org;
 mod profile;
 mod project;
 mod registry;
@@ -307,6 +309,9 @@ enum Command {
     /// asks for, rotate or revoke a grant's token.
     #[command(subcommand, visible_alias = "grant")]
     Grants(grants::Command),
+    /// Organizations: delete one with what it holds.
+    #[command(subcommand, visible_alias = "organization")]
+    Org(org::Command),
 }
 
 #[derive(Debug, Subcommand)]
@@ -732,6 +737,14 @@ where
                 input: lock.as_mut().map(|l| l as &mut dyn std::io::BufRead),
             };
             return grants::run(command, &options, &dir, &mut prompt, out).await;
+        }
+        Command::Org(command) => {
+            let stdin = std::io::stdin();
+            let mut lock = stdin.is_terminal().then(|| stdin.lock());
+            let mut prompt = project::Prompt {
+                input: lock.as_mut().map(|l| l as &mut dyn std::io::BufRead),
+            };
+            return org::run(command, &options, &dir, &mut prompt, out).await;
         }
         project @ (Command::Link { .. }
         | Command::Deploy { .. }

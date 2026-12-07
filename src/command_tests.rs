@@ -2120,3 +2120,138 @@ async fn monorepos_translate_every_wrangler_directory() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The fake API of organization `acme` (`o1`) with `blockers`; a DELETE answers `delete`.
+fn org_api(blockers: serde_json::Value, delete: (u16, serde_json::Value)) -> Fake {
+    Fake::start(
+        move |seen: &Seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/me") => (200, me()),
+            ("GET", "/organizations/o1/deletion" | "/organizations/other/deletion") => (
+                200,
+                json!({ "slug": "acme", "name": "Acme", "blockers": blockers }).to_string(),
+            ),
+            ("DELETE", "/organizations/o1" | "/organizations/other") => {
+                (delete.0, delete.1.to_string())
+            }
+            _ => (
+                404,
+                json!({ "error": "not_found", "message": "not found" }).to_string(),
+            ),
+        },
+    )
+}
+
+/// Runs `opngw org delete …` with `answer` typed on the terminal.
+async fn org_delete(fake: &Fake, args: &[&str], answer: &str) -> (Result<(), Error>, String) {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let dir = temp(&format!(
+        "org-delete-{}",
+        RUNS.fetch_add(1, Ordering::SeqCst)
+    ));
+    let config = logged_in(&dir, &fake.url);
+    let mut line = vec![
+        "opngw",
+        "--config-dir",
+        config.to_str().unwrap(),
+        "org",
+        "delete",
+    ];
+    line.extend_from_slice(args);
+    let matches = crate::command().try_get_matches_from(line).unwrap();
+    let cli = <crate::Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap();
+    let crate::Command::Org(command) = cli.command else {
+        panic!("not an org command");
+    };
+    let mut input = std::io::Cursor::new(answer.as_bytes().to_vec());
+    let mut prompt = crate::project::Prompt {
+        input: Some(&mut input),
+    };
+    let options = crate::login::Options::default();
+    let mut out = Vec::new();
+    let result = crate::org::run(command, &options, &config, &mut prompt, &mut out).await;
+    std::fs::remove_dir_all(&dir).unwrap();
+    (result, String::from_utf8(out).unwrap())
+}
+
+#[tokio::test]
+async fn org_delete_lists_blockers_and_asks_for_the_slug() {
+    let blockers =
+        json!([{ "kind": "applications", "count": 2 }, { "kind": "buckets", "count": 1 }]);
+    let fake = org_api(blockers, (204, json!(null)));
+
+    // Resources stand in the way without --cascade: nothing is deleted.
+    let (result, text) = org_delete(&fake, &["acme"], "acme\n").await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("opngw org delete acme --cascade"), "{error}");
+    assert!(
+        text.contains("Organization Acme (acme) still has:\n  2 applications\n  1 bucket\n"),
+        "{text}"
+    );
+    assert!(!fake.requests().iter().any(|r| r.starts_with("DELETE")));
+
+    // A wrong slug deletes nothing.
+    let (result, text) = org_delete(&fake, &["acme", "--cascade"], "acme-x\n").await;
+    result.unwrap();
+    assert!(text.ends_with("Nothing deleted.\n"), "{text}");
+    assert!(!fake.requests().iter().any(|r| r.starts_with("DELETE")));
+
+    // The slug confirms; the org was named by slug and is addressed by id.
+    let (result, text) = org_delete(&fake, &["acme", "--cascade"], "acme\n").await;
+    result.unwrap();
+    assert!(
+        text.contains("Type the organization's slug (acme) to confirm: "),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("Deleted organization Acme (acme).\n"),
+        "{text}"
+    );
+    assert_eq!(
+        fake.body("DELETE /organizations/o1").as_deref(),
+        Some(r#"{"confirm":"acme","cascade":true}"#)
+    );
+}
+
+#[tokio::test]
+async fn org_delete_without_a_terminal_needs_yes() {
+    let fake = org_api(json!([]), (204, json!(null)));
+    let dir = temp("org-delete-yes");
+    let config = logged_in(&dir, &fake.url);
+    // Tests have no terminal on standard input.
+    let (result, text) = opngw(&config, &dir, &["org", "delete", "acme"]).await;
+    assert!(result.unwrap_err().to_string().contains("--yes"));
+    assert!(
+        text.contains("Organization Acme (acme) is empty."),
+        "{text}"
+    );
+
+    // An organization the person is not a member of (a platform administrator's) passes as is.
+    let (result, _) = opngw(&config, &dir, &["org", "delete", "other", "--yes"]).await;
+    result.unwrap();
+    assert_eq!(
+        fake.body("DELETE /organizations/other").as_deref(),
+        Some(r#"{"confirm":"acme","cascade":false}"#)
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn org_delete_explains_refusals() {
+    for (status, code, expected) in [
+        (402, "billing_read_only", "platform administrator"),
+        (403, "forbidden", "only an owner of acme"),
+        (409, "organization_not_empty", "--cascade"),
+        (400, "confirmation_mismatch", "does not match"),
+    ] {
+        let fake = org_api(
+            json!([]),
+            (
+                status,
+                json!({ "error": code, "message": "refused", "diagnostics": { "blockers": [] } }),
+            ),
+        );
+        let (result, _) = org_delete(&fake, &["acme", "--yes"], "").await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(expected), "{status}: {error}");
+    }
+}

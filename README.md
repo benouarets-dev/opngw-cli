@@ -90,7 +90,14 @@ opngw email sending enable mail.example.com --zone example.com   # prints the DN
 opngw email sending verify mail.example.com
 opngw email sending send --from shop@mail.example.com --to you@example.org --subject Hi --text Hi
 opngw email sending list                            # also: status, dns, disable, send-raw
+
+opngw org delete acme                               # lists what is left; type the slug to confirm
+opngw org delete acme --cascade                     # removes applications, databases, buckets … too
 ```
+
+`opngw org delete` is for an owner of the organization or a platform administrator. Without
+`--cascade` it stops while the organization still has resources; without a terminal it needs
+`--yes`. A cascade that stops midway continues when run again.
 
 `opngw --help` and `opngw <command> --help` list every command and option. The guide is
 [docs/guides/cli.md](https://github.com/benouarets-dev/opngw/blob/main/docs/guides/cli.md) of

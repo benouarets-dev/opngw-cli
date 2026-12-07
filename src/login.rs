@@ -147,16 +147,41 @@ pub(crate) struct Connection {
     pub organization_slug: Option<String>,
 }
 
-/// Connects with `OPNGW_TOKEN` (pipelines) or else the login of `opngw login`.
-pub(crate) async fn connect(options: &Options, dir: &Path) -> Result<Connection, Error> {
-    let profile = Profile::load(dir)?;
+/// The client of `OPNGW_TOKEN` (pipelines, `true`) or else of the login of `opngw login`.
+fn authenticate(options: &Options, profile: &Profile) -> Result<(Client, bool), Error> {
     if let Some(token) = &options.token {
         let url = options
             .url
             .clone()
             .or_else(|| profile.server.clone())
             .ok_or_else(|| Error::Usage("set OPNGW_URL or --url".into()))?;
-        let client = Client::new(&url, token, options.ca_file.as_deref())?;
+        return Ok((Client::new(&url, token, options.ca_file.as_deref())?, true));
+    }
+    let (Some(server), Some(token)) = (&profile.server, &profile.token) else {
+        return Err(Error::Usage(
+            "not logged in: run `opngw login` (self-hosted: `opngw login --server <console \
+             address>`; pipelines set OPNGW_URL and OPNGW_TOKEN)"
+                .into(),
+        ));
+    };
+    if let Some(url) = &options.url
+        && server_url(url)? != *server
+    {
+        return Err(Error::Usage(format!(
+            "logged in to {server}, not {url}; run `opngw login --server {url}`"
+        )));
+    }
+    Ok((
+        Client::new(server, token, options.ca_file.as_deref())?,
+        false,
+    ))
+}
+
+/// Connects with `OPNGW_TOKEN` (pipelines) or else the login of `opngw login`.
+pub(crate) async fn connect(options: &Options, dir: &Path) -> Result<Connection, Error> {
+    let profile = Profile::load(dir)?;
+    let (client, pipeline) = authenticate(options, &profile)?;
+    if pipeline {
         let info: TokenInfo = client.call(Method::GET, "/token", None::<&()>).await?;
         if let Some(wanted) = &options.tenant
             && *wanted != info.tenant_id
@@ -173,21 +198,6 @@ pub(crate) async fn connect(options: &Options, dir: &Path) -> Result<Connection,
             organization_slug: None,
         });
     }
-    let (Some(server), Some(token)) = (&profile.server, &profile.token) else {
-        return Err(Error::Usage(
-            "not logged in: run `opngw login` (self-hosted: `opngw login --server <console \
-             address>`; pipelines set OPNGW_URL and OPNGW_TOKEN)"
-                .into(),
-        ));
-    };
-    if let Some(url) = &options.url
-        && server_url(url)? != *server
-    {
-        return Err(Error::Usage(format!(
-            "logged in to {server}, not {url}; run `opngw login --server {url}`"
-        )));
-    }
-    let client = Client::new(server, token, options.ca_file.as_deref())?;
     if let Some(wanted) = &options.tenant {
         let me: Me = client.call(Method::GET, "/me", None::<&()>).await?;
         let choices = me.choices();
@@ -208,6 +218,33 @@ pub(crate) async fn connect(options: &Options, dir: &Path) -> Result<Connection,
         organization: profile.organization.as_ref().map(|o| o.id.clone()),
         organization_slug: profile.organization.map(|o| o.slug),
     })
+}
+
+/// Connects for a command on the organization `wanted` (id or slug) and returns its id: a
+/// person's login looks it up among their organizations; one they are not a member of (a
+/// platform administrator's) and a pipeline's token pass `wanted` on as it is.
+pub(crate) async fn organization(
+    options: &Options,
+    dir: &Path,
+    wanted: &str,
+) -> Result<(Client, String), Error> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return Err(Error::Usage("name the organization (id or slug)".into()));
+    }
+    let profile = Profile::load(dir)?;
+    let (client, pipeline) = authenticate(options, &profile)?;
+    if pipeline {
+        return Ok((client, wanted.to_owned()));
+    }
+    let me: Me = client.call(Method::GET, "/me", None::<&()>).await?;
+    let id = me
+        .organizations
+        .iter()
+        .map(|o| &o.organization)
+        .find(|o| o.id == wanted || o.slug == wanted)
+        .map_or_else(|| wanted.to_owned(), |o| o.id.clone());
+    Ok((client, id))
 }
 
 /// The console of the managed service at opngw.com, used when no server is given or remembered.
