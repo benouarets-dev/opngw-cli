@@ -531,10 +531,18 @@ fn worker(
     };
     runtime.d1 = read_json("d1.json");
     runtime.assets = read_json("assets.json");
+    // An OpenNext cache to populate (opngw ADR-0122 addendum 2026-12-07): its values next to the
+    // assets, in the layout's populate directory.
+    runtime.populate = read_json("populate.json");
     let assets = ctx.state.join("assets").join(&iso.unit.name);
     let _ = std::fs::remove_dir_all(&assets);
     if runtime.assets.is_some() {
         copy_tree(&extras.join("assets"), &assets)?;
+    }
+    let populate = ctx.state.join("populate").join(&iso.unit.name);
+    let _ = std::fs::remove_dir_all(&populate);
+    if runtime.populate.is_some() {
+        copy_tree(&extras.join("populate"), &populate)?;
     }
     let (text, bindings) = opngw_workerd::Worker::environment(&env, BTreeMap::new());
     let described = opngw_workerd::described_objects(&env);
