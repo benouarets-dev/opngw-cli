@@ -193,6 +193,7 @@ pub(crate) async fn run(
             .await
         }
         AppCommand::Validate { .. } => unreachable!("validated offline"),
+        AppCommand::Connect { .. } => unreachable!("handled in lib.rs"),
     }
 }
 

@@ -51,6 +51,7 @@ mod app;
 pub mod client;
 #[cfg(test)]
 mod command_tests;
+mod connect;
 pub mod credential_helper;
 mod db;
 mod db_schema;
@@ -486,6 +487,16 @@ enum RegistryCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AppCommand {
+    /// Connect the opngw app (or `--authenticator`) on your phone to your account: prints a
+    /// one-time QR code to scan (5 minutes, once). Needs `opngw login`, not a token.
+    Connect {
+        /// Connect Authenticator instead of the opngw app.
+        #[arg(long)]
+        authenticator: bool,
+        /// Print `{url, client, expires_at}` as JSON once, without a QR code.
+        #[arg(long)]
+        json: bool,
+    },
     /// Check an application manifest (`opngw.yaml`) and report every problem with its line and
     /// column. Needs no server.
     Validate {
@@ -771,6 +782,15 @@ where
                 .text(&format!("/tenants/{tenant}/audit/export"))
                 .await?;
             return save(output.as_deref(), &lines, out);
+        }
+        Command::App(AppCommand::Connect {
+            authenticator,
+            json,
+        }) => {
+            let stdin = std::io::stdin();
+            let mut lock = stdin.is_terminal().then(|| stdin.lock());
+            let input = lock.as_mut().map(|l| l as &mut dyn std::io::BufRead);
+            return connect::run(&client, authenticator, json, input, out).await;
         }
         Command::App(command) => return app::run(&client, &tenant, command, out).await,
         Command::Storage(command) => {

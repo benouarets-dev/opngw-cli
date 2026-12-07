@@ -2255,3 +2255,84 @@ async fn org_delete_explains_refusals() {
         assert!(error.contains(expected), "{status}: {error}");
     }
 }
+
+#[tokio::test]
+async fn app_connect_prints_a_pairing_code() {
+    let fake = Fake::start(
+        |seen: &Seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/me") => (200, me()),
+            ("POST", "/me/app-pairings") => {
+                let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
+                let client = body["client"].as_str().unwrap();
+                let path = if client == "app" {
+                    "app"
+                } else {
+                    "authenticator"
+                };
+                (
+                    200,
+                    json!({
+                        "code": "c0de",
+                        "url": format!("https://console.example.com/{path}/connect?code=c0de"),
+                        "expires_at": "2026-12-07T18:05:00Z",
+                    })
+                    .to_string(),
+                )
+            }
+            _ => (
+                404,
+                json!({ "error": "not_found", "message": "unexpected" }).to_string(),
+            ),
+        },
+    );
+    let dir = temp("connect");
+    let config = logged_in(&dir, &fake.url);
+
+    let (result, out) = opngw(
+        &config,
+        &dir,
+        &["app", "connect", "--authenticator", "--json"],
+    )
+    .await;
+    result.unwrap();
+    let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        printed,
+        json!({
+            "url": "https://console.example.com/authenticator/connect?code=c0de",
+            "client": "authenticator",
+            "expires_at": "2026-12-07T18:05:00Z",
+        })
+    );
+
+    // Without a terminal the code is printed once, with its QR code.
+    let (result, out) = opngw(&config, &dir, &["app", "connect"]).await;
+    result.unwrap();
+    assert!(
+        out.contains("https://console.example.com/app/connect?code=c0de"),
+        "{out}"
+    );
+    assert!(out.contains('▀') || out.contains('▄'), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn app_connect_is_refused_to_tokens() {
+    let fake = Fake::start(
+        |seen: &Seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/me") => (200, me()),
+            _ => (
+                403,
+                json!({ "error": "forbidden", "message": "forbidden" }).to_string(),
+            ),
+        },
+    );
+    let dir = temp("connect-token");
+    let config = logged_in(&dir, &fake.url);
+    let (result, _) = opngw(&config, &dir, &["app", "connect"]).await;
+    let Err(Error::Usage(message)) = result else {
+        panic!("{result:?}");
+    };
+    assert!(message.contains("opngw login"), "{message}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
