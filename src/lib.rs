@@ -56,6 +56,7 @@ pub mod credential_helper;
 mod db;
 mod db_schema;
 mod deploy;
+mod deployments;
 mod dev;
 mod device;
 mod email;
@@ -291,6 +292,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Deployments of the linked application: one with its builds, containers and DNS status,
+    /// and the DNS sync of a live one (opngw ADR-0165 §3).
+    #[command(subcommand, visible_alias = "deployment")]
+    Deployments(deployments::Command),
     /// Secrets and variables of the linked application, per environment.
     #[command(subcommand)]
     Env(EnvCommand),
@@ -763,6 +768,7 @@ where
         | Command::Translate { .. }
         | Command::Logs { .. }
         | Command::Environments { .. }
+        | Command::Deployments(_)
         | Command::Env(_)) => {
             // Locked only on a terminal: `env add` reads a piped value from standard input.
             let stdin = std::io::stdin();
@@ -922,6 +928,10 @@ async fn run_project(
         Command::Environments { app, json } => {
             let target = project::target(options, dir, cwd, app.as_deref()).await?;
             environments::list(&target, json, out).await
+        }
+        Command::Deployments(command) => {
+            let target = project::target(options, dir, cwd, command.app()).await?;
+            deployments::run(&target, command, out).await
         }
         Command::Env(command) => {
             let scope = match &command {

@@ -73,6 +73,8 @@ printf %s "$VALUE" | opngw env add smtp-password -e production
 opngw env pull                                      # variables into .env.local
 opngw deploy --prod --wait                          # stores a changed opngw.yaml first
 opngw logs --follow --since 1h
+opngw deployments show <id>                         # builds, containers and the DNS status of its hosts
+opngw deployments dns-sync <id>                     # publish a live deployment's hosts in DNS again
 opngw grants ls                                     # management access waiting for approval
 opngw grants approve ABCD-EFGH                      # the waiting deployment starts
 
