@@ -239,9 +239,15 @@ enum Command {
         /// Replace an existing `./opngw.yaml` with `--write`.
         #[arg(long, requires = "write")]
         force: bool,
-        /// Print the API's answer (manifest, Dockerfiles, diagnostics) as JSON.
+        /// Print the API's answer (manifest, Dockerfiles, diagnostics, mapping) as JSON.
         #[arg(long)]
         json: bool,
+        /// Every directory of the repository with a Wrangler file (a monorepo): one section per
+        /// directory with its path, application name, mapping and diagnostics; with `--write`
+        /// each directory's `opngw.yaml`. Skips `.gitignore`d files, `node_modules`,
+        /// `.wrangler` and build output.
+        #[arg(long, conflicts_with = "host")]
+        all: bool,
     },
     /// Output of the linked application's containers, or the build output of its newest
     /// deployment.
@@ -811,6 +817,7 @@ where
 }
 
 /// `link`, `deploy`, `translate`, `logs` and `env`: commands on one application (directory).
+#[allow(clippy::too_many_lines)] // one arm per command
 async fn run_project(
     command: Command,
     options: &login::Options,
@@ -845,12 +852,14 @@ async fn run_project(
             write,
             force,
             json,
+            all,
         } => {
             let request = wrangler::Request {
                 host: host.as_deref(),
                 write,
                 force,
                 json,
+                all,
             };
             wrangler::run(options, dir, cwd, &request, out).await
         }

@@ -2,12 +2,13 @@
 //! (`wrangler.json`, `wrangler.jsonc` or `wrangler.toml`) and no `opngw.yaml` is translated by the
 //! control plane's dry run, `POST /tenants/{tenant}/applications/translate`. `opngw deploy` and
 //! `opngw link` use the translation in memory and write nothing; `opngw translate` shows it and
-//! writes `opngw.yaml` only with `--write`.
+//! writes `opngw.yaml` only with `--write`; `opngw translate --all` does so for every directory of a
+//! monorepo that has a Wrangler file (opngw ADR-0122 addendum 2026-12-07).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use http::Method;
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,25 @@ pub struct Diagnostic {
     pub docs: Option<String>,
 }
 
+/// One line of the import preview: a Wrangler key path and the `opngw.yaml` path it became, or
+/// why it was not imported (opngw ADR-0122 addendum 2026-12-07).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mapping {
+    /// Key path in Wrangler's notation (`d1_databases[0]`, `vars.API_URL`).
+    pub wrangler: String,
+    /// The `opngw.yaml` path; `None` when not imported.
+    #[serde(default)]
+    pub opngw: Option<String>,
+    /// The diagnostic code on this path.
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    /// The application a service binding or tail consumer reaches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application: Option<String>,
+}
+
 /// The framework the translator detected.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Framework {
@@ -64,6 +84,9 @@ pub(crate) struct Translation {
     pub dockerfiles: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub diagnostics: Vec<Diagnostic>,
+    /// The field-by-field preview (control planes before 2026-12-07 send none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mapping: Vec<Mapping>,
 }
 
 /// The Wrangler file of `dir`, if it has one.
@@ -158,6 +181,55 @@ pub(crate) fn diagnostics(file: &str, list: &[Diagnostic]) -> String {
     text
 }
 
+/// The field-by-field preview as a table: `wrangler path -> opngw.yaml path (note) [code]`, or
+/// `not imported [code]`. `sibling` names the repository directory of a service binding's
+/// application (`--all`); empty without a preview.
+pub(crate) fn mapping(list: &[Mapping], sibling: &dyn Fn(&str) -> Option<String>) -> String {
+    if list.is_empty() {
+        return String::new();
+    }
+    let width = list
+        .iter()
+        .map(|m| m.wrangler.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(40);
+    let mut text = String::from("Mapping (wrangler -> opngw.yaml):\n");
+    for m in list {
+        let mut line = format!("  {:width$}  ", m.wrangler);
+        if let Some(to) = m.opngw.as_deref() {
+            let _ = write!(line, "-> {to}");
+            if let Some(note) = m.note.as_deref() {
+                let _ = write!(line, "  ({note})");
+            }
+        } else {
+            line.push_str("not imported");
+            if let Some(note) = m.note.as_deref() {
+                let _ = write!(line, ": {note}");
+            }
+        }
+        if let Some(code) = m.code.as_deref() {
+            let _ = write!(line, " [{code}]");
+        }
+        if let Some(application) = m.application.as_deref() {
+            match sibling(application) {
+                Some(path) => {
+                    let _ = write!(line, "; in this repository at ./{path}");
+                }
+                None => {
+                    let _ = write!(
+                        line,
+                        "; not in this repository: {application} must exist in the tenant"
+                    );
+                }
+            }
+        }
+        text.push_str(line.trim_end());
+        text.push('\n');
+    }
+    text
+}
+
 /// `N errors, N warnings, N notes`, leaving out the levels that have none.
 fn counts(list: &[Diagnostic]) -> String {
     let parts: Vec<String> = [
@@ -228,11 +300,14 @@ pub(crate) fn rejection(list: &[Diagnostic]) -> String {
 
 /// What `opngw translate` was asked for.
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // the command's flags
 pub(crate) struct Request<'a> {
     pub host: Option<&'a str>,
     pub write: bool,
     pub force: bool,
     pub json: bool,
+    /// Every directory of the repository with a Wrangler file (`--all`).
+    pub all: bool,
 }
 
 /// `opngw translate`: shows the `opngw.yaml` a deployment of `cwd` would use and the diagnostics;
@@ -244,6 +319,9 @@ pub(crate) async fn run(
     request: &Request<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
+    if request.all {
+        return run_all(options, dir, cwd, request, out).await;
+    }
     if config(cwd).is_none() {
         return Err(Error::Usage(format!(
             "no Wrangler configuration ({}) in {}",
@@ -267,7 +345,10 @@ pub(crate) async fn run(
         let text = serde_json::to_string_pretty(&t).map_err(|e| Error::Usage(e.to_string()))?;
         write(out, &format!("{text}\n"))?;
     } else {
-        let mut text = String::new();
+        let mut text = mapping(&t.mapping, &|_| None);
+        if !text.is_empty() {
+            text.push('\n');
+        }
         if let Some(manifest) = t.manifest.as_deref() {
             text.push_str(manifest);
             if !manifest.ends_with('\n') {
@@ -305,6 +386,281 @@ pub(crate) async fn run(
             )
         };
         write(out, &note)?;
+    }
+    Ok(())
+}
+
+/// Directories never searched for Wrangler files: dependencies, Wrangler's state, build output.
+const SKIP: [&str; 11] = [
+    "node_modules",
+    ".wrangler",
+    ".git",
+    "dist",
+    "build",
+    ".open-next",
+    ".svelte-kit",
+    ".next",
+    ".output",
+    ".vercel",
+    "target",
+];
+
+/// The repository's root: git's top level, else `cwd`.
+fn root(cwd: &Path) -> PathBuf {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| PathBuf::from(s.trim_end()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| cwd.to_path_buf())
+}
+
+/// The directories below `cwd` with a Wrangler file, sorted. In a git repository git lists the
+/// files (tracked and untracked, without what `.gitignore` excludes); elsewhere the directories
+/// are walked. [`SKIP`] is left out either way.
+pub(crate) fn projects(cwd: &Path) -> Vec<PathBuf> {
+    let skipped = |p: &Path| {
+        p.components()
+            .any(|c| SKIP.iter().any(|s| c.as_os_str() == *s))
+    };
+    let listed = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ])
+        .args(CONFIGS)
+        .args(CONFIGS.map(|c| format!("**/{c}")))
+        .output()
+        .ok()
+        .filter(|o| o.status.success());
+    let mut found: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Some(listed) = listed {
+        for file in listed.stdout.split(|b| *b == 0).filter(|f| !f.is_empty()) {
+            let file = PathBuf::from(String::from_utf8_lossy(file).into_owned());
+            let dir = file.parent().map_or_else(PathBuf::new, Path::to_path_buf);
+            if !skipped(&dir) && cwd.join(&file).is_file() {
+                found.insert(dir);
+            }
+        }
+    } else {
+        walk(cwd, Path::new(""), 0, &skipped, &mut found);
+    }
+    found.into_iter().collect()
+}
+
+fn walk(
+    base: &Path,
+    rel: &Path,
+    depth: usize,
+    skipped: &dyn Fn(&Path) -> bool,
+    found: &mut BTreeSet<PathBuf>,
+) {
+    if depth > 12 || skipped(rel) {
+        return;
+    }
+    let here = base.join(rel);
+    if config(&here).is_some() {
+        found.insert(rel.to_path_buf());
+    }
+    let Ok(entries) = std::fs::read_dir(&here) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            walk(
+                base,
+                &rel.join(entry.file_name()),
+                depth + 1,
+                skipped,
+                found,
+            );
+        }
+    }
+}
+
+/// One directory of `--all`.
+#[derive(Debug, Serialize)]
+struct Project {
+    /// The directory relative to the repository's root: the `path` to connect it with.
+    path: String,
+    /// The application's name (from the manifest; `None` when the translation failed).
+    name: Option<String>,
+    translation: Translation,
+    /// The directory relative to `cwd`.
+    #[serde(skip)]
+    dir: PathBuf,
+}
+
+/// `./<path>`, or `.` for the root.
+fn shown(path: &str) -> String {
+    if path.is_empty() {
+        ".".to_owned()
+    } else {
+        format!("./{path}")
+    }
+}
+
+/// `opngw translate --all`: every directory with a Wrangler file below `cwd`, each its own
+/// application; `--write` writes each one's `opngw.yaml` only when all of them translate.
+#[allow(clippy::too_many_lines)] // find, translate, check, print, write
+async fn run_all(
+    options: &Options,
+    dir: &Path,
+    cwd: &Path,
+    request: &Request<'_>,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let dirs = projects(cwd);
+    if dirs.is_empty() {
+        return Err(Error::Usage(format!(
+            "no Wrangler configuration ({}) in {} or below",
+            CONFIGS.join(", "),
+            cwd.display()
+        )));
+    }
+    let root = root(cwd);
+    let prefix = cwd
+        .canonicalize()
+        .ok()
+        .zip(root.canonicalize().ok())
+        .and_then(|(c, r)| c.strip_prefix(&r).ok().map(Path::to_path_buf))
+        .unwrap_or_default();
+    // The path relative to the repository's root (`prefix.join("")` would end in a slash).
+    let path = |d: &Path| {
+        if d.as_os_str().is_empty() {
+            prefix.to_string_lossy().into_owned()
+        } else {
+            prefix.join(d).to_string_lossy().into_owned()
+        }
+    };
+    let existing: Vec<String> = dirs
+        .iter()
+        .filter(|d| cwd.join(d).join(MANIFEST).exists())
+        .map(|d| shown(&path(d)))
+        .collect();
+    if request.write && !request.force && !existing.is_empty() {
+        return Err(Error::Usage(format!(
+            "{MANIFEST} exists already in {}; pass --force to replace them (nothing was written)",
+            existing.join(", ")
+        )));
+    }
+    let connection = login::connect(options, dir).await?;
+    let mut projects = Vec::new();
+    for d in &dirs {
+        let Some(t) = translate(&connection.client, &connection.tenant, &cwd.join(d), None).await?
+        else {
+            continue;
+        };
+        let name = t
+            .manifest
+            .as_deref()
+            .filter(|_| t.ok)
+            .and_then(|m| name(m).ok());
+        projects.push(Project {
+            path: path(d),
+            name,
+            translation: t,
+            dir: d.clone(),
+        });
+    }
+    // One application per directory: a name twice is refused with both paths.
+    let mut by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for p in &projects {
+        if let Some(name) = &p.name {
+            by_name
+                .entry(name.clone())
+                .or_default()
+                .push(shown(&p.path));
+        }
+    }
+    let duplicates: Vec<String> = by_name
+        .iter()
+        .filter(|(_, paths)| paths.len() > 1)
+        .map(|(name, paths)| format!("{name} ({})", paths.join(" and ")))
+        .collect();
+    if request.json {
+        let text =
+            serde_json::to_string_pretty(&projects).map_err(|e| Error::Usage(e.to_string()))?;
+        write(out, &format!("{text}\n"))?;
+    } else {
+        let sibling = |application: &str| {
+            by_name
+                .get(application)
+                .and_then(|paths| paths.first())
+                .map(|p| p.trim_start_matches("./").to_owned())
+        };
+        let mut text = String::new();
+        for p in &projects {
+            let _ = writeln!(
+                text,
+                "== {} (application {}) ==",
+                shown(&p.path),
+                p.name.as_deref().unwrap_or("?")
+            );
+            text.push_str(&mapping(&p.translation.mapping, &sibling));
+            text.push_str(&report(&p.translation));
+            if !request.write && cwd.join(&p.dir).join(MANIFEST).exists() {
+                let _ = writeln!(
+                    text,
+                    "{}/{MANIFEST} exists and wins: deployments use it, not this translation.",
+                    shown(&p.path)
+                );
+            }
+            text.push('\n');
+        }
+        let failed = projects.iter().filter(|p| !p.translation.ok).count();
+        let _ = writeln!(
+            text,
+            "{} Workers project(s), {} translate{}. Connect each as its own application with its path.",
+            projects.len(),
+            projects.len() - failed,
+            if failed == 0 {
+                String::new()
+            } else {
+                format!(", {failed} cannot run on opngw")
+            }
+        );
+        write(out, &text)?;
+    }
+    if !duplicates.is_empty() {
+        return Err(Error::Invalid(format!(
+            "one application name in several directories: {}; give each Worker its own name \
+             (nothing was written)",
+            duplicates.join(", ")
+        )));
+    }
+    let failed: Vec<String> = projects
+        .iter()
+        .filter(|p| !p.translation.ok)
+        .map(|p| shown(&p.path))
+        .collect();
+    if !failed.is_empty() {
+        return Err(Error::Invalid(format!(
+            "{} cannot run on opngw; nothing was written",
+            failed.join(", ")
+        )));
+    }
+    if request.write {
+        for p in &projects {
+            let target = cwd.join(&p.dir).join(MANIFEST);
+            let manifest = p.translation.manifest.as_deref().unwrap_or_default();
+            std::fs::write(&target, manifest)
+                .map_err(|e| Error::Io(target.display().to_string(), e))?;
+            if !request.json {
+                write(out, &format!("Wrote {}/{MANIFEST}.\n", shown(&p.path)))?;
+            }
+        }
     }
     Ok(())
 }

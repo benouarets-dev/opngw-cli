@@ -77,7 +77,8 @@ opngw grants ls                                     # management access waiting 
 opngw grants approve ABCD-EFGH                      # the waiting deployment starts
 
 cd my-worker                                        # wrangler.jsonc, no opngw.yaml
-opngw translate                                     # the opngw.yaml it deploys with; writes nothing
+opngw translate                                     # field-by-field mapping + the opngw.yaml it deploys with; writes nothing
+opngw translate --all                               # monorepo: every directory with a Wrangler file
 opngw deploy --prod --wait                          # translates in memory, stops on errors
 
 opngw registry setup registry.example.com           # docker push signs in through the browser

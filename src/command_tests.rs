@@ -1938,3 +1938,185 @@ async fn app_metrics_print_components_and_busy_steps() {
     assert_eq!(json["total"]["requests"], 12);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The dry run as the control plane answers it: the translator itself.
+fn translating_api() -> Fake {
+    Fake::start(|seen: &Seen| {
+        match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/me") => (200, me()),
+        ("POST", "/tenants/t1/applications/translate") => {
+            let request: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
+            let files = request["files"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
+                .collect();
+            let t = opngw_wrangler::translate(&opngw_wrangler::Input {
+                files,
+                host: Some("example.com".into()),
+            });
+            (200, serde_json::to_string(&t).unwrap())
+        }
+        _ => (
+            404,
+            json!({ "error": "not_found", "message": format!("unexpected {} {}", seen.method, seen.path) })
+                .to_string(),
+        ),
+    }
+    })
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one story: find, preview, write, refuse
+async fn monorepos_translate_every_wrangler_directory() {
+    let fake = translating_api();
+    let dir = temp("workers-monorepo");
+    let config = logged_in(&dir, &fake.url);
+    let repo = dir.join("repo");
+    let put = |path: &str, text: &str| {
+        let file = repo.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    put(
+        "apps/web/wrangler.jsonc",
+        r#"{ "name": "web", "main": "src/index.ts", "compatibility_date": "2026-11-01",
+             // A sibling Worker of this repository and one elsewhere.
+             "services": [{ "binding": "API", "service": "api" }, { "binding": "PAY", "service": "payments" }],
+             "ai": { "binding": "AI" } }"#,
+    );
+    put(
+        "apps/api/wrangler.toml",
+        "name = \"api\"\nmain = \"src/index.ts\"\ncompatibility_date = \"2026-11-01\"\n[vars]\nAPI_URL = \"https://api.example.com\"\n",
+    );
+    put("apps/web/node_modules/dep/wrangler.json", "{}");
+    put("apps/web/.wrangler/tmp/wrangler.json", "{}");
+    put("apps/web/dist/wrangler.json", "{}");
+    put("ignored/wrangler.json", "{}");
+    put(".gitignore", "ignored/\n");
+    let git = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["init", "-q"])
+        .status()
+        .is_ok_and(|s| s.success());
+
+    let found = crate::wrangler::projects(&repo);
+    let mut expected = vec![
+        std::path::PathBuf::from("apps/api"),
+        std::path::PathBuf::from("apps/web"),
+    ];
+    if !git {
+        // Without git, .gitignore is not read; the skip list still applies.
+        expected.push("ignored".into());
+    }
+    assert_eq!(found, expected);
+    if !git {
+        std::fs::remove_dir_all(repo.join("ignored")).unwrap();
+    }
+
+    // The preview: one section per directory; the unsupported binding refuses, nothing written.
+    let (result, text) = opngw(&config, &repo, &["translate", "--all"]).await;
+    assert!(
+        matches!(&result, Err(Error::Invalid(m)) if m == "./apps/web cannot run on opngw; nothing was written"),
+        "{result:?}"
+    );
+    assert!(
+        text.contains("== ./apps/api (application api) ==\nMapping (wrangler -> opngw.yaml):\n"),
+        "{text}"
+    );
+    assert!(text.contains("-> components.worker.env.API_URL"), "{text}");
+    assert!(text.contains("== ./apps/web (application ?) =="), "{text}");
+    assert!(text.contains("  ai  "), "{text}");
+    assert!(
+        text.contains("not imported [unsupported_binding]"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("node_modules") && !text.contains("ignored"),
+        "{text}"
+    );
+    assert!(
+        text.contains("2 Workers project(s), 1 translate, 1 cannot run on opngw."),
+        "{text}"
+    );
+    assert!(!repo.join("apps/api/opngw.yaml").exists());
+
+    // Fixed: service bindings name the sibling's directory, or say the application must exist.
+    put(
+        "apps/web/wrangler.jsonc",
+        r#"{ "name": "web", "main": "src/index.ts", "compatibility_date": "2026-11-01",
+             "services": [{ "binding": "API", "service": "api" }, { "binding": "PAY", "service": "payments" }] }"#,
+    );
+    let (result, text) = opngw(&config, &repo, &["translate", "--all"]).await;
+    result.unwrap();
+    assert!(text.contains("-> resources.api  (service binding API to the application api); in this repository at ./apps/api"), "{text}");
+    assert!(
+        text.contains("not in this repository: payments must exist in the tenant"),
+        "{text}"
+    );
+    let (result, text) = opngw(&config, &repo, &["translate", "--all", "--json"]).await;
+    result.unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(answer[0]["path"], "apps/api");
+    assert_eq!(answer[1]["name"], "web");
+    assert!(
+        answer[1]["translation"]["mapping"]
+            .as_array()
+            .unwrap()
+            .len()
+            > 3
+    );
+
+    // --write writes every directory's opngw.yaml; again only with --force.
+    let (result, text) = opngw(&config, &repo, &["translate", "--all", "--write"]).await;
+    result.unwrap();
+    assert!(
+        text.contains("Wrote ./apps/api/opngw.yaml.\nWrote ./apps/web/opngw.yaml.\n"),
+        "{text}"
+    );
+    assert!(
+        std::fs::read_to_string(repo.join("apps/web/opngw.yaml"))
+            .unwrap()
+            .contains("name: web")
+    );
+    let (result, _) = opngw(&config, &repo, &["translate", "--all", "--write"]).await;
+    assert!(
+        matches!(&result, Err(Error::Usage(m)) if m.contains("./apps/api, ./apps/web") && m.contains("--force")),
+        "{result:?}"
+    );
+    let (result, _) = opngw(
+        &config,
+        &repo,
+        &["translate", "--all", "--write", "--force"],
+    )
+    .await;
+    result.unwrap();
+
+    // One name in two directories is refused with both paths.
+    put(
+        "apps/api2/wrangler.json",
+        r#"{ "name": "api", "main": "i.js", "compatibility_date": "2026-11-01" }"#,
+    );
+    let (result, _) = opngw(&config, &repo, &["translate", "--all"]).await;
+    assert!(
+        matches!(&result, Err(Error::Invalid(m)) if m.contains("api (./apps/api and ./apps/api2)")),
+        "{result:?}"
+    );
+    // From a subdirectory, paths stay relative to the repository's root.
+    if git {
+        let (result, text) = opngw(&config, &repo.join("apps/web"), &["translate", "--all"]).await;
+        result.unwrap();
+        assert!(
+            text.contains("== ./apps/web (application web) =="),
+            "{text}"
+        );
+    }
+    assert!(
+        fake.requests().iter().all(|r| !r.contains("unexpected")),
+        "{:?}",
+        fake.requests()
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
