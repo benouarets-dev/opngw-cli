@@ -350,8 +350,8 @@ pub struct Approval {
 }
 
 /// The message of an error answer (`{"error": …, "message": …}`, or Cloudflare's envelope); a
-/// refused Wrangler configuration (`422 wrangler_unsupported`, opngw ADR-0122) keeps its
-/// diagnostics, a deployment waiting for approval (`422 approval_required`, opngw ADR-0138) its
+/// refused Wrangler configuration (`422 wrangler_unsupported`, opngw ADR-0122) and a deployment
+/// the installation cannot serve (`422 runtime_incompatible`, ADR-0166) keep their diagnostics, a deployment waiting for approval (`422 approval_required`, opngw ADR-0138) its
 /// approvals.
 fn api_error(status: StatusCode, body: &[u8]) -> Error {
     #[derive(serde::Deserialize)]
@@ -374,7 +374,8 @@ fn api_error(status: StatusCode, body: &[u8]) -> Error {
         return Error::Api(status, String::from_utf8_lossy(body).trim().to_owned());
     };
     match b.error.as_str() {
-        "wrangler_unsupported" => {
+        // A deployment the installation cannot serve has the same diagnostics (ADR-0166 §4).
+        "wrangler_unsupported" | "runtime_incompatible" => {
             match serde_json::from_value::<Vec<crate::wrangler::Diagnostic>>(b.diagnostics) {
                 Ok(diagnostics) if !diagnostics.is_empty() => Error::Wrangler(diagnostics),
                 _ => Error::Api(status, b.message),
@@ -391,6 +392,15 @@ fn api_error(status: StatusCode, body: &[u8]) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deployment_the_installation_cannot_serve_keeps_its_diagnostics() {
+        let body = br#"{"error":"runtime_incompatible","message":"no","diagnostics":[{"level":"error","path":"resources.files","code":"binding_unavailable","message":"resources.files (bucket): this installation has no approved storage node; add one","docs":"https://developers.opngw.com/reference/wrangler#binding_unavailable"}]}"#;
+        match api_error(StatusCode::UNPROCESSABLE_ENTITY, body) {
+            Error::Wrangler(diagnostics) => assert_eq!(diagnostics.len(), 1),
+            other => panic!("{other:?}"),
+        }
+    }
 
     #[test]
     fn error_answers_keep_their_diagnostics() {
