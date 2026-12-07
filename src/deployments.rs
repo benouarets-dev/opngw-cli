@@ -1,5 +1,5 @@
 //! `opngw deployments`: one deployment of the linked application with its builds, containers and
-//! DNS status, and the explicit DNS sync of a live deployment (opngw ADR-0165 §3).
+//! DNS status, and the explicit DNS sync of a live deployment (opngw ADR-0168 §3).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

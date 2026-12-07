@@ -293,7 +293,7 @@ enum Command {
         json: bool,
     },
     /// Deployments of the linked application: one with its builds, containers and DNS status,
-    /// and the DNS sync of a live one (opngw ADR-0165 §3).
+    /// and the DNS sync of a live one (opngw ADR-0168 §3).
     #[command(subcommand, visible_alias = "deployment")]
     Deployments(deployments::Command),
     /// Secrets and variables of the linked application, per environment.
