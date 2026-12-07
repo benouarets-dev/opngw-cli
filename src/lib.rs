@@ -488,12 +488,13 @@ enum RegistryCommand {
 #[derive(Debug, Subcommand)]
 pub(crate) enum AppCommand {
     /// Connect the opngw app (or `--authenticator`) on your phone to your account: prints a
-    /// one-time QR code to scan (5 minutes, once). Needs `opngw login`, not a token.
+    /// one-time QR code to scan (5 minutes, once), then the number to pick in the app; waits
+    /// until the phone is connected. Needs `opngw login`, not a token.
     Connect {
         /// Connect Authenticator instead of the opngw app.
         #[arg(long)]
         authenticator: bool,
-        /// Print `{url, client, expires_at}` as JSON once, without a QR code.
+        /// Print `{id, url, client, expires_at}` as JSON once, without a QR code or waiting.
         #[arg(long)]
         json: bool,
     },

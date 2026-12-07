@@ -2258,8 +2258,21 @@ async fn org_delete_explains_refusals() {
 
 #[tokio::test]
 async fn app_connect_prints_a_pairing_code() {
+    // The pairing is followed: waiting, scanned (the number to pick), then connected.
+    let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_polls = std::sync::Arc::clone(&polls);
     let fake = Fake::start(
-        |seen: &Seen| match (seen.method.as_str(), seen.path.as_str()) {
+        move |seen: &Seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/me/app-pairings/p1") => {
+                let n = seen_polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let status = ["waiting", "scanned", "scanned", "active"][n.min(3)];
+                (
+                    200,
+                    json!({ "status": status, "number": (status != "waiting").then_some(42),
+                            "device_name": "Pixel", "expires_at": "2026-12-07T18:05:00Z" })
+                    .to_string(),
+                )
+            }
             ("GET", "/me") => (200, me()),
             ("POST", "/me/app-pairings") => {
                 let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
@@ -2272,6 +2285,7 @@ async fn app_connect_prints_a_pairing_code() {
                 (
                     200,
                     json!({
+                        "id": "p1",
                         "code": "c0de",
                         "url": format!("https://console.example.com/{path}/connect?code=c0de"),
                         "expires_at": "2026-12-07T18:05:00Z",
@@ -2299,13 +2313,14 @@ async fn app_connect_prints_a_pairing_code() {
     assert_eq!(
         printed,
         json!({
+            "id": "p1",
             "url": "https://console.example.com/authenticator/connect?code=c0de",
             "client": "authenticator",
             "expires_at": "2026-12-07T18:05:00Z",
         })
     );
 
-    // Without a terminal the code is printed once, with its QR code.
+    // Without a terminal the code is printed once, with its QR code, and followed to the end.
     let (result, out) = opngw(&config, &dir, &["app", "connect"]).await;
     result.unwrap();
     assert!(
@@ -2313,6 +2328,9 @@ async fn app_connect_prints_a_pairing_code() {
         "{out}"
     );
     assert!(out.contains('▀') || out.contains('▄'), "{out}");
+    assert_eq!(out.matches("Pick this number").count(), 1, "{out}");
+    assert!(out.contains("    42\n"), "{out}");
+    assert!(out.ends_with("Connected: Pixel.\n"), "{out}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

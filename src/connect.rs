@@ -14,12 +14,22 @@ use crate::{Client, Error, write};
 
 #[derive(Debug, Deserialize)]
 struct Pairing {
+    id: String,
     url: String,
     expires_at: String,
 }
 
+/// Where a pairing stands after the scan (`GET /me/app-pairings/{id}`).
+#[derive(Debug, Deserialize)]
+struct Status {
+    status: String,
+    number: Option<i64>,
+    device_name: Option<String>,
+}
+
 #[derive(Serialize)]
 struct Printed<'a> {
+    id: &'a str,
     url: &'a str,
     client: &'a str,
     expires_at: &'a str,
@@ -52,7 +62,55 @@ async fn pairing(client: &Client, which: &str) -> Result<Pairing, Error> {
         })
 }
 
-/// Prints a pairing code; on a terminal, Enter prints a new one and `q` quits.
+#[cfg(not(test))]
+const POLL: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+const POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Follows a pairing until it ends: prints the number to pick once the phone scanned the code.
+/// `Ok(true)` when the phone is connected, `Ok(false)` when the pairing was rejected or expired.
+async fn follow(client: &Client, id: &str, name: &str, out: &mut dyn Write) -> Result<bool, Error> {
+    let path = format!("/me/app-pairings/{id}");
+    let mut shown = false;
+    loop {
+        tokio::time::sleep(POLL).await;
+        let status: Status = client.call(Method::GET, &path, None::<&()>).await?;
+        let device = status.device_name.as_deref().unwrap_or("the phone");
+        match status.status.as_str() {
+            "scanned" if !shown => {
+                if let Some(number) = status.number {
+                    write(
+                        out,
+                        &format!(
+                            "\n{device} scanned the code. Pick this number in {name}:\n\n    {number}\n\n"
+                        ),
+                    )?;
+                    shown = true;
+                }
+            }
+            "active" => {
+                write(out, &format!("Connected: {device}.\n"))?;
+                return Ok(true);
+            }
+            "rejected" => {
+                write(
+                    out,
+                    "The pairing was rejected (wrong number or cancelled in the app).\n",
+                )?;
+                return Ok(false);
+            }
+            "expired" => {
+                write(out, "The code expired.\n")?;
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Prints a pairing code and follows it until the phone is connected; the person picks the
+/// printed number in the app. On a terminal a rejected or expired code can be replaced (Enter) or
+/// left (`q`).
 ///
 /// # Errors
 ///
@@ -77,6 +135,7 @@ pub(crate) async fn run(
     if json {
         let pairing = pairing(client, which).await?;
         let printed = Printed {
+            id: &pairing.id,
             url: &pairing.url,
             client: which,
             expires_at: &pairing.expires_at,
@@ -97,8 +156,11 @@ pub(crate) async fn run(
                 pairing.expires_at
             ),
         )?;
-        let Some(lines) = input.as_mut() else {
+        if follow(client, &pairing.id, name, out).await? {
             return Ok(());
+        }
+        let Some(lines) = input.as_mut() else {
+            return Err(Error::Invalid("the app was not connected".into()));
         };
         write(out, "Enter: new code, q: quit\n")?;
         let mut line = String::new();
