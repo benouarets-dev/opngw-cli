@@ -23,7 +23,7 @@ pub(crate) enum Command {
     /// create organizations (platform administrators create them in the platform console).
     #[command(visible_alias = "new")]
     Create {
-        /// Display name, e.g. "Acme GmbH".
+        /// Display name, e.g. `Acme GmbH`.
         name: String,
         /// URL-safe identifier (a-z, 0-9, -); derived from the name when left out.
         #[arg(long)]
