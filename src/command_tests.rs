@@ -2354,3 +2354,48 @@ async fn app_connect_is_refused_to_tokens() {
     assert!(message.contains("opngw login"), "{message}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn org_create_derives_the_slug_and_explains_refusals() {
+    let fake = Fake::start(|seen: &Seen| match (seen.method.as_str(), seen.path.as_str()) {
+        ("POST", "/organizations") if seen.body.contains("\"taken\"") => (
+            409,
+            json!({ "error": "conflict", "message": "already exists" }).to_string(),
+        ),
+        ("POST", "/organizations") if seen.body.contains("\"closed\"") => (
+            403,
+            json!({ "error": "self_service_disabled", "message": "this installation does not let people create organizations" }).to_string(),
+        ),
+        ("POST", "/organizations") => (
+            201,
+            json!({ "id": "o9", "name": "Acme GmbH", "slug": "acme-gmbh", "created_at": "2026-12-07T00:00:00Z" })
+                .to_string(),
+        ),
+        _ => (
+            404,
+            json!({ "error": "not_found", "message": "not found" }).to_string(),
+        ),
+    });
+    let dir = temp("org-create");
+    let config = logged_in(&dir, &fake.url);
+
+    let (result, text) = opngw(&config, &dir, &["org", "create", "Acme GmbH"]).await;
+    result.unwrap();
+    assert_eq!(
+        fake.body("POST /organizations").as_deref(),
+        Some(r#"{"name":"Acme GmbH","slug":"acme-gmbh"}"#)
+    );
+    assert!(
+        text.contains("Created organization Acme GmbH (acme-gmbh), id o9. You are its owner."),
+        "{text}"
+    );
+    let (result, text) = opngw(&config, &dir, &["org", "create", "Acme GmbH", "--json"]).await;
+    result.unwrap();
+    assert!(text.contains("\"id\": \"o9\""), "{text}");
+
+    let (result, _) = opngw(&config, &dir, &["org", "create", "Acme", "--slug", "taken"]).await;
+    assert!(result.unwrap_err().to_string().contains("choose another with --slug"));
+    let (result, _) = opngw(&config, &dir, &["org", "create", "Acme", "--slug", "closed"]).await;
+    assert!(result.unwrap_err().to_string().contains("platform console"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

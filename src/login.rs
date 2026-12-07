@@ -247,6 +247,19 @@ pub(crate) async fn organization(
     Ok((client, id))
 }
 
+/// The client of the login of `opngw login`, for what only people may do (management tokens are
+/// refused by the control plane anyway, e.g. creating organizations).
+pub(crate) fn interactive(options: &Options, dir: &Path, what: &str) -> Result<Client, Error> {
+    let profile = Profile::load(dir)?;
+    let (client, pipeline) = authenticate(options, &profile)?;
+    if pipeline {
+        return Err(Error::Usage(format!(
+            "management tokens cannot {what}; unset OPNGW_TOKEN and sign in with `opngw login`"
+        )));
+    }
+    Ok(client)
+}
+
 /// The console of the managed service at opngw.com, used when no server is given or remembered.
 pub(crate) const MANAGED_SERVER: &str = "https://app.opngw.com";
 

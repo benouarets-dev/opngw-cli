@@ -91,11 +91,14 @@ opngw email sending verify mail.example.com
 opngw email sending send --from shop@mail.example.com --to you@example.org --subject Hi --text Hi
 opngw email sending list                            # also: status, dns, disable, send-raw
 
+opngw org create "Acme GmbH"                        # slug acme-gmbh; --slug, --json
 opngw org delete acme                               # lists what is left; type the slug to confirm
 opngw org delete acme --cascade                     # removes applications, databases, buckets … too
 ```
 
-`opngw org delete` is for an owner of the organization or a platform administrator. Without
+`opngw org create` works where the installation lets people create organizations
+(`[organizations] self_service`, opngw ADR-0165); you become the owner. Platform administrators
+create them in the platform console. `opngw org delete` is for an owner of the organization or a platform administrator. Without
 `--cascade` it stops while the organization still has resources; without a terminal it needs
 `--yes`. A cascade that stops midway continues when run again.
 
