@@ -400,6 +400,24 @@ fn api_error(status: StatusCode, body: &[u8]) -> Error {
             Ok(a) if !a.approvals.is_empty() => Error::Approval(b.message, a.approvals),
             _ => Error::Api(status, b.message),
         },
+        // A deployment pinned to a commit (opngw ADR-0054 addendum 2026-12-08): what to do.
+        "reference_not_found" => Error::Api(
+            status,
+            format!(
+                "{}\n  the connected branch or commit is not in the repository (or the token \
+                 cannot see it); a rollback (`opngw deployments redeploy <id>` without \
+                 --current) does not read the repository",
+                b.message
+            ),
+        ),
+        "repository_unreachable" => Error::Api(
+            status,
+            format!(
+                "{}\n  the repository did not answer; try again, or roll back with \
+                 `opngw deployments redeploy <id>` without --current, which does not read it",
+                b.message
+            ),
+        ),
         _ => Error::Api(status, b.message),
     }
 }
@@ -413,6 +431,24 @@ mod tests {
         let body = br#"{"error":"runtime_incompatible","message":"no","diagnostics":[{"level":"error","path":"resources.files","code":"binding_unavailable","message":"resources.files (bucket): this installation has no approved storage node; add one","docs":"https://developers.opngw.com/reference/wrangler#binding_unavailable"}]}"#;
         match api_error(StatusCode::UNPROCESSABLE_ENTITY, body) {
             Error::Wrangler(diagnostics) => assert_eq!(diagnostics.len(), 1),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn repository_errors_say_what_to_do() {
+        let body = br#"{"error":"reference_not_found","message":"branch main not found"}"#;
+        match api_error(StatusCode::UNPROCESSABLE_ENTITY, body) {
+            Error::Api(status, message) => {
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                assert!(message.starts_with("branch main not found\n"), "{message}");
+                assert!(message.contains("without --current"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let body = br#"{"error":"repository_unreachable","message":"timeout"}"#;
+        match api_error(StatusCode::BAD_GATEWAY, body) {
+            Error::Api(_, message) => assert!(message.contains("try again"), "{message}"),
             other => panic!("{other:?}"),
         }
     }

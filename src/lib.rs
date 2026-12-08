@@ -311,8 +311,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Deployments of the linked application: one with its builds, containers and DNS status,
-    /// and the DNS sync of a live one (opngw ADR-0168 §3).
+
+    /// Deployments of the linked application: the list with their commits, one with its builds,
+    /// containers and DNS status, a redeployment or rollback, and the DNS sync of a live one
+    /// (opngw ADR-0168 §3).
     #[command(subcommand, visible_alias = "deployment")]
     Deployments(deployments::Command),
     /// Secrets and variables of the linked application, per environment.
@@ -973,7 +975,12 @@ async fn run_project(
         }
         Command::Deployments(command) => {
             let target = project::target(options, dir, cwd, command.app()).await?;
-            deployments::run(&target, command, out).await
+            let stdin = std::io::stdin();
+            let mut lock = stdin.is_terminal().then(|| stdin.lock());
+            let mut prompt = project::Prompt {
+                input: lock.as_mut().map(|l| l as &mut dyn std::io::BufRead),
+            };
+            deployments::run(&target, command, &mut prompt, out).await
         }
         Command::Env(command) => {
             let scope = match &command {

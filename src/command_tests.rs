@@ -2751,3 +2751,132 @@ async fn platform_tenant_delete_now_waits_for_the_app() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The fake API of `shop` with two deployments, one at a commit.
+fn deployments_api() -> Fake {
+    Fake::start(|seen: &Seen| {
+        let ok = |body: String| (200, body);
+        let d1 = json!({
+            "id": "d1", "environment": "production", "status": "superseded", "images": {},
+            "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+            "created_at": "2026-12-08T09:00:00Z",
+        });
+        match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/me") => ok(me()),
+            ("GET", "/tenants/t1/applications?q=shop&limit=200") => {
+                ok(json!({ "applications": [{ "id": "a1", "name": "shop" }], "total": 1 }).to_string())
+            }
+            ("GET", "/tenants/t1/applications/a1") => ok(application("version: 1\nname: shop\n")),
+            ("GET", "/tenants/t1/applications/a1/deployments?offset=2&limit=2") => ok(json!({
+                "deployments": [d1.clone()], "total": 3,
+            })
+            .to_string()),
+            ("GET", "/tenants/t1/applications/a1/deployments/d1") => ok(d1.to_string()),
+            ("POST", "/tenants/t1/applications/a1/deployments/d1/redeploy") => (
+                201,
+                json!({
+                    "id": "d3", "environment": "production", "status": "pending", "images": {},
+                    "commit_sha": "0123456789abcdef0123456789abcdef01234567",
+                    "created_at": "2026-12-08T10:00:00Z",
+                })
+                .to_string(),
+            ),
+            _ => (
+                404,
+                json!({ "error": "not_found", "message": format!("unexpected {} {}", seen.method, seen.path) })
+                    .to_string(),
+            ),
+        }
+    })
+}
+
+#[tokio::test]
+async fn deployments_list_pages_and_shows_the_commit() {
+    let fake = deployments_api();
+    let dir = temp("deployments-list");
+    let config = logged_in(&dir, &fake.url);
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "deployments",
+            "list",
+            "--app",
+            "shop",
+            "--page",
+            "2",
+            "--per-page",
+            "2",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(text.contains("  0123456  "), "{text}");
+    assert!(text.ends_with("Page 2 of 2 (3 deployments)\n"), "{text}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_rollback_asks_first_and_current_sends_the_source() {
+    let fake = deployments_api();
+    let dir = temp("deployments-redeploy");
+    let config = logged_in(&dir, &fake.url);
+    // Without a terminal and without --yes nothing is deployed.
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &["deployments", "redeploy", "d1", "--app", "shop"],
+    )
+    .await;
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains("at commit 0123456"), "{message}");
+    assert!(message.contains("pass --yes"), "{message}");
+    assert!(
+        !fake.requests().iter().any(|r| r.starts_with("POST")),
+        "{:?}",
+        fake.requests()
+    );
+    // A rollback sends no body.
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["deployments", "redeploy", "d1", "--app", "shop", "--yes"],
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(
+        text,
+        "Deployment d3 of shop (production) started from d1 (commit 0123456).\n"
+    );
+    assert_eq!(
+        fake.body("POST /tenants/t1/applications/a1/deployments/d1/redeploy")
+            .unwrap_or_default(),
+        ""
+    );
+    // --current sends {"source": "current"}.
+    let fake = deployments_api();
+    let config = logged_in(&dir, &fake.url);
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &[
+            "deployments",
+            "redeploy",
+            "d1",
+            "--app",
+            "shop",
+            "--current",
+            "--yes",
+        ],
+    )
+    .await;
+    result.unwrap();
+    let body: serde_json::Value = serde_json::from_str(
+        &fake
+            .body("POST /tenants/t1/applications/a1/deployments/d1/redeploy")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body, json!({ "source": "current" }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
