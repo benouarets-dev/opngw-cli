@@ -32,6 +32,23 @@ pub(crate) struct RegistryEntry {
     pub token: Option<String>,
 }
 
+/// The login of `opngw login --platform` (opngw ADR-0089 addendum), apart from the tenant
+/// login: platform commands use only this, never `OPNGW_TOKEN`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PlatformLogin {
+    /// The platform console, e.g. `https://platform.example.com`.
+    pub server: String,
+    /// Login token (`opngw_pt_…`); absent after `opngw logout --platform`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// E-mail address of the platform admin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// End at the latest (RFC 3339); it ends earlier after an hour without use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expires_at: Option<String>,
+}
+
 /// Contents of `config.json`; unknown keys are kept.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Profile {
@@ -53,6 +70,9 @@ pub(crate) struct Profile {
     /// Registry logins of the docker credential helper by host.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub registries: BTreeMap<String, RegistryEntry>,
+    /// The login of `opngw login --platform`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<PlatformLogin>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -180,6 +200,20 @@ mod tests {
         assert!(out.token.is_none() && out.tenant.is_none());
         assert_eq!(out.server.as_deref(), Some("https://a.example"));
         assert_eq!(out.registries.len(), 1);
+        // The platform login is its own section and outlives `opngw logout`.
+        out.platform = Some(PlatformLogin {
+            server: "https://platform.example".into(),
+            token: Some("opngw_pt_x".into()),
+            user: Some("admin@example.com".into()),
+            max_expires_at: Some("2026-12-08T18:00:00Z".into()),
+        });
+        out.save(&dir).unwrap();
+        let mut read = Profile::load(&dir).unwrap();
+        assert_eq!(read.platform, out.platform);
+        read.sign_out();
+        assert!(read.platform.is_some());
+        let text = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(text.contains(r#""platform": {"#), "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

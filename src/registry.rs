@@ -76,6 +76,7 @@ pub(crate) async fn device_login(
             extra: &[("service", &target.host)],
             browser,
             ca_file,
+            device_name: None,
         },
         out,
     )

@@ -111,7 +111,7 @@ fn pick<'a>(choices: &'a [Choice], wanted: &str) -> Result<&'a Choice, Error> {
 }
 
 /// A server URL without trailing slash; `https://` unless given.
-fn server_url(text: &str) -> Result<String, Error> {
+pub(crate) fn server_url(text: &str) -> Result<String, Error> {
     let text = text.trim().trim_end_matches('/');
     let url = if text.contains("://") {
         text.to_owned()
@@ -289,6 +289,7 @@ pub(crate) async fn login(
             extra: &[],
             browser,
             ca_file,
+            device_name: None,
         },
         out,
     )

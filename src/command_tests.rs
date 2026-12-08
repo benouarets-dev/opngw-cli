@@ -2411,3 +2411,343 @@ async fn org_create_derives_the_slug_and_explains_refusals() {
     assert!(result.unwrap_err().to_string().contains("platform console"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A configuration directory with the tenant login and a platform login at `server`.
+fn platform_logged_in(dir: &Path, server: &str) -> std::path::PathBuf {
+    let config = logged_in(dir, server);
+    let mut profile: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(config.join("config.json")).unwrap())
+            .unwrap();
+    profile["platform"] = json!({
+        "server": server,
+        "token": "opngw_pt_test",
+        "user": "admin@example.com",
+        "max_expires_at": "2026-12-08T20:00:00Z",
+    });
+    std::fs::write(config.join("config.json"), profile.to_string()).unwrap();
+    config
+}
+
+/// The fake platform surface: tenant `acme/staging` (`t2`, named `Staging`); deleting it now
+/// answers 428 `approvals` times with the same challenge, then `last`.
+fn platform_api(approvals: usize, last: (u16, serde_json::Value)) -> Fake {
+    let asked = Arc::new(AtomicUsize::new(0));
+    Fake::start(move |seen: &Seen| {
+        let step_up = || {
+            (
+                428,
+                json!({
+                    "error": "mfa_confirmation_required",
+                    "message": "confirm in the app",
+                    "diagnostics": { "step_up": {
+                        "challenge": "c1", "number": 42, "expires_at": "2026-12-08T12:10:00Z",
+                    } },
+                })
+                .to_string(),
+            )
+        };
+        match (seen.method.as_str(), seen.path.as_str()) {
+            ("POST", "/cli/device") => (
+                200,
+                json!({
+                    "device_code": "dc", "user_code": "ABCD-EFGH",
+                    "verification_uri": "https://platform.example/device",
+                    "expires_in": 600, "interval": 1,
+                })
+                .to_string(),
+            ),
+            ("POST", "/cli/token") => (
+                200,
+                json!({
+                    "access_token": "opngw_pt_new", "token_type": "Bearer", "expires_in": 3600,
+                    "max_expires_at": "2026-12-08T20:00:00Z",
+                })
+                .to_string(),
+            ),
+            ("POST", "/cli/revoke") => (200, "{}".into()),
+            ("GET", "/me") => (
+                200,
+                json!({ "user": { "email": "admin@example.com" }, "organizations": [] })
+                    .to_string(),
+            ),
+            ("GET", "/organizations") => (
+                200,
+                json!([{ "id": "o1", "slug": "acme", "name": "Acme" }]).to_string(),
+            ),
+            ("GET", "/organizations/o1/tenants") => (
+                200,
+                json!([
+                    { "id": "t1", "slug": "default", "name": "Default" },
+                    { "id": "t2", "slug": "staging", "name": "Staging" },
+                ])
+                .to_string(),
+            ),
+            ("GET", "/platform/deletions/preview?tenant_id=t2") => (
+                200,
+                json!({
+                    "kind": "tenant", "confirm": "Staging", "organization_id": "o1",
+                    "organization_name": "Acme", "tenant_name": "Staging", "tenants": 2,
+                    "last_tenant": false, "organization_after": "Acme keeps its other tenant.",
+                    "scheduled": null,
+                })
+                .to_string(),
+            ),
+            ("POST", "/platform/deletions") if seen.body.contains(r#""now":true"#) => {
+                if asked.fetch_add(1, Ordering::SeqCst) < approvals {
+                    step_up()
+                } else {
+                    (last.0, last.1.to_string())
+                }
+            }
+            ("POST", "/platform/deletions") => (
+                201,
+                json!({
+                    "scheduled": {
+                        "id": "s1", "kind": "tenant", "organization_id": "o1",
+                        "tenant_id": "t2", "run_at": "2026-12-10T12:00:00Z",
+                        "suspend": true, "state": "scheduled",
+                    },
+                    "organization_after": "Acme keeps its other tenant.",
+                })
+                .to_string(),
+            ),
+            ("GET", "/platform/deletions") => (
+                200,
+                json!([{
+                    "id": "s1", "kind": "tenant", "organization_id": "o1",
+                    "organization_name": "Acme", "tenant_id": "t2", "tenant_name": "Staging",
+                    "run_at": "2026-12-10T12:00:00Z", "suspend": true, "state": "scheduled",
+                }])
+                .to_string(),
+            ),
+            _ => (
+                404,
+                json!({ "error": "not_found", "message": "not found" }).to_string(),
+            ),
+        }
+    })
+}
+
+#[tokio::test]
+async fn platform_login_is_its_own_section_and_never_the_management_token() {
+    let fake = platform_api(0, (204, json!(null)));
+    let dir = temp("platform-login");
+    let config = logged_in(&dir, &fake.url);
+
+    // Platform commands without a platform login fail, even with a management token.
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &["--token", "opngw_pat_x", "platform", "deletions"],
+    )
+    .await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("opngw login --platform"), "{error}");
+    assert_eq!(fake.requests(), Vec::<String>::new());
+
+    // The device login names this machine and asks to type the code (no link with it).
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &["login", "--platform", "--server", &fake.url, "--no-browser"],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.contains("Open https://platform.example/device\nand type the code ABCD-EFGH"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Logged in to the platform at") && text.contains("admin@example.com"),
+        "{text}"
+    );
+    let start = fake.body("POST /cli/device").unwrap();
+    assert!(start.contains("client_id=opngw+cli"), "{start}");
+    let profile: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(config.join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(profile["platform"]["token"], "opngw_pt_new");
+    assert_eq!(
+        profile["platform"]["max_expires_at"],
+        "2026-12-08T20:00:00Z"
+    );
+    assert_eq!(profile["token"], "opngw_rt_test", "the tenant login stays");
+
+    let (result, text) = opngw(&config, &dir, &["whoami", "--platform"]).await;
+    result.unwrap();
+    assert!(
+        text.starts_with("admin@example.com (platform admin)\n"),
+        "{text}"
+    );
+
+    // Logging out ends only the platform login.
+    let (result, text) = opngw(&config, &dir, &["logout", "--platform"]).await;
+    result.unwrap();
+    assert!(text.contains("Logged out of the platform"), "{text}");
+    assert_eq!(
+        fake.body("POST /cli/revoke").as_deref(),
+        Some("token=opngw_pt_new")
+    );
+    let profile: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(config.join("config.json")).unwrap())
+            .unwrap();
+    assert!(profile["platform"]["token"].is_null());
+    assert_eq!(profile["token"], "opngw_rt_test");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn platform_tenant_delete_schedules_cancels_and_lists() {
+    let fake = platform_api(0, (204, json!(null)));
+    let dir = temp("platform-schedule");
+    let config = platform_logged_in(&dir, &fake.url);
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "platform",
+            "tenant",
+            "delete",
+            "acme/staging",
+            "--at",
+            "2026-12-10T12:00:00Z",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.contains("The tenant Staging in Acme will be deleted at 2026-12-10T12:00:00Z.\nIt is suspended until then."),
+        "{text}"
+    );
+    assert_eq!(
+        fake.body("POST /platform/deletions").as_deref(),
+        Some(r#"{"tenant_id":"t2","at":"2026-12-10T12:00:00Z","suspend":true}"#)
+    );
+
+    let (result, text) = opngw(&config, &dir, &["platform", "deletions"]).await;
+    result.unwrap();
+    assert_eq!(
+        text,
+        "2026-12-10T12:00:00Z  scheduled  tenant Staging in Acme  (suspended)\n"
+    );
+
+    // --yes alone is refused: it needs --confirm-name (and that needs --now).
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &["platform", "tenant", "delete", "t2", "--now", "--yes"],
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Args(_))));
+    // Without a terminal, deleting now needs --confirm-name and --yes.
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &["platform", "tenant", "delete", "t2", "--now"],
+    )
+    .await;
+    assert!(result.unwrap_err().to_string().contains("--confirm-name"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn platform_tenant_delete_now_waits_for_the_app() {
+    let fake = platform_api(
+        2,
+        (200, json!({ "scheduled": null, "organization_after": "" })),
+    );
+    let dir = temp("platform-now");
+    let config = platform_logged_in(&dir, &fake.url);
+    let now = [
+        "platform",
+        "tenant",
+        "delete",
+        "acme/staging",
+        "--now",
+        "--confirm-name",
+        "Staging",
+        "--yes",
+    ];
+    let (result, text) = opngw(&config, &dir, &now).await;
+    result.unwrap();
+    // The number is shown once; the same challenge is sent until the app approved it.
+    assert_eq!(text.matches("Approve the number 42").count(), 1, "{text}");
+    assert!(
+        text.ends_with("Deleted the tenant Staging in Acme.\n"),
+        "{text}"
+    );
+    let bodies: Vec<String> = fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.method == "POST" && s.path == "/platform/deletions")
+        .map(|s| s.body.clone())
+        .collect();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(
+        bodies[0],
+        r#"{"tenant_id":"t2","now":true,"confirm":"Staging"}"#
+    );
+    assert_eq!(
+        bodies[2],
+        r#"{"tenant_id":"t2","now":true,"confirm":"Staging","mfa_challenge":"c1"}"#
+    );
+
+    // A wrong name sends nothing.
+    let wrong = [
+        "platform",
+        "tenant",
+        "delete",
+        "t2",
+        "--now",
+        "--confirm-name",
+        "Prod",
+        "--yes",
+    ];
+    let (result, _) = opngw(&config, &dir, &wrong).await;
+    assert!(result.unwrap_err().to_string().contains("does not match"));
+    assert_eq!(
+        fake.requests()
+            .iter()
+            .filter(|r| *r == "POST /platform/deletions")
+            .count(),
+        3
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // Denied in the app: nothing deleted.
+    let denied = platform_api(
+        1,
+        (403, json!({ "error": "mfa_denied", "message": "denied" })),
+    );
+    let dir = temp("platform-denied");
+    let config = platform_logged_in(&dir, &denied.url);
+    let (result, _) = opngw(&config, &dir, &now).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("denied in the opngw app")
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // An ended platform login says how to log in again.
+    let ended = platform_api(
+        0,
+        (
+            401,
+            json!({ "error": "platform_login_expired", "message": "expired" }),
+        ),
+    );
+    let dir = temp("platform-ended");
+    let config = platform_logged_in(&dir, &ended.url);
+    let (result, _) = opngw(&config, &dir, &now).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("opngw login --platform")
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

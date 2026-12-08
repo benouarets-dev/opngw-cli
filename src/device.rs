@@ -34,6 +34,8 @@ pub(crate) struct Flow<'a> {
     pub browser: bool,
     /// Additional CA certificates.
     pub ca_file: Option<&'a str>,
+    /// Name of this machine, shown to the person who approves (`device_name`).
+    pub device_name: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,6 +54,9 @@ struct DeviceAuthorization {
 pub(crate) struct Tokens {
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
+    /// A platform login's end at the latest (RFC 3339).
+    #[serde(default)]
+    pub max_expires_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +115,24 @@ pub(crate) fn oauth_message(body: &[u8]) -> String {
     )
 }
 
+/// Name of this machine for the approval page, if the system tells it.
+pub(crate) fn machine_name() -> Option<String> {
+    let from_env = ["COMPUTERNAME", "HOSTNAME"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok());
+    let name = from_env.or_else(|| {
+        Command::new("hostname")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+    })?;
+    let name = name.trim();
+    (!name.is_empty() && name.len() <= 255).then(|| name.to_owned())
+}
+
 /// Opens `url` in the default browser; failing silently (the URL is printed anyway).
 pub(crate) fn open_browser(url: &str) {
     let command = if cfg!(target_os = "macos") {
@@ -134,25 +157,24 @@ pub(crate) fn open_browser(url: &str) {
 /// Runs the device login: prints the address and code to `out`, opens the browser and polls until
 /// the login is approved, denied or expired.
 pub(crate) async fn login(flow: Flow<'_>, out: &mut dyn Write) -> Result<Tokens, Error> {
-    let (status, body) = post(
-        flow.base,
-        flow.device,
-        &[("client_id", flow.client)],
-        flow.ca_file,
-    )
-    .await?;
+    let mut start = vec![("client_id", flow.client)];
+    if let Some(name) = flow.device_name {
+        start.push(("device_name", name));
+    }
+    let (status, body) = post(flow.base, flow.device, &start, flow.ca_file).await?;
     if !status.is_success() {
         return Err(Error::Api(status, oauth_message(&body)));
     }
     let device: DeviceAuthorization = json(&body)?;
-    let url = device
-        .verification_uri_complete
-        .clone()
-        .unwrap_or_else(|| device.verification_uri.clone());
+    // Without a link that carries the code (platform logins), the person types the code.
+    let (url, verb) = device.verification_uri_complete.clone().map_or_else(
+        || (device.verification_uri.clone(), "type"),
+        |url| (url, "confirm"),
+    );
     write(
         out,
         &format!(
-            "Open {url}\nand confirm the code {} (valid for {} minutes).\n",
+            "Open {url}\nand {verb} the code {} (valid for {} minutes).\n",
             device.user_code,
             device.expires_in / 60
         ),

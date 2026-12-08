@@ -22,6 +22,11 @@
 //! opngw grants ls                                # management access waiting for approval
 //! opngw grants approve ABCD-EFGH                 # the waiting deployment starts
 //! opngw org delete acme --cascade                # asks to type the slug; --yes in scripts
+//! opngw login --platform --server https://platform.example.com   # platform admin, app-confirmed
+//! opngw platform tenant delete acme/staging --at +2d             # suspended until then
+//! opngw platform tenant delete acme/staging --cancel
+//! opngw platform tenant delete acme/staging --now                # type the name, approve in the app
+//! opngw platform deletions
 //! opngw translate                                # opngw.yaml of a Workers project (wrangler.jsonc)
 //! opngw logs --follow --since 1h
 //! opngw logs --build
@@ -68,6 +73,7 @@ mod logs;
 mod metrics;
 pub mod node;
 mod org;
+mod platform;
 mod profile;
 mod project;
 mod registry;
@@ -165,11 +171,24 @@ enum Command {
         /// Only print the address to open.
         #[arg(long)]
         no_browser: bool,
+        /// Sign in as platform admin at the platform console (`--server`): type the code there
+        /// and confirm in the opngw app. The login is kept apart from the tenant login and ends
+        /// after an hour without use, eight hours at most.
+        #[arg(long)]
+        platform: bool,
     },
     /// End the login and forget it.
-    Logout,
+    Logout {
+        /// End the platform login instead.
+        #[arg(long)]
+        platform: bool,
+    },
     /// Show who is signed in and the organization and tenant commands act on.
-    Whoami,
+    Whoami {
+        /// Show the platform login instead.
+        #[arg(long)]
+        platform: bool,
+    },
     /// Choose the organization and tenant commands act on: `--tenant <id|slug>`, or from a list.
     Switch,
     /// Declarative configuration of the tenant.
@@ -318,6 +337,10 @@ enum Command {
     /// Organizations: delete one with what it holds.
     #[command(subcommand, visible_alias = "organization")]
     Org(org::Command),
+    /// The whole installation, as platform admin with `opngw login --platform`: delete tenants
+    /// on a date or now, list scheduled deletions.
+    #[command(subcommand)]
+    Platform(platform::Command),
 }
 
 #[derive(Debug, Subcommand)]
@@ -733,11 +756,30 @@ where
         ca_file: cli.ca_file,
     };
     let command = match cli.command {
-        Command::Login { server, no_browser } => {
+        Command::Login {
+            server,
+            no_browser,
+            platform: true,
+        } => {
+            return platform::login(&options, server.as_deref(), !no_browser, &dir, out).await;
+        }
+        Command::Login {
+            server, no_browser, ..
+        } => {
             return login::login(&options, server.as_deref(), !no_browser, &dir, out).await;
         }
-        Command::Logout => return login::logout(&options, &dir, out).await,
-        Command::Whoami => return login::whoami(&options, &dir, out).await,
+        Command::Logout { platform: true } => return platform::logout(&options, &dir, out).await,
+        Command::Logout { .. } => return login::logout(&options, &dir, out).await,
+        Command::Whoami { platform: true } => return platform::whoami(&options, &dir, out).await,
+        Command::Whoami { .. } => return login::whoami(&options, &dir, out).await,
+        Command::Platform(command) => {
+            let stdin = std::io::stdin();
+            let mut lock = stdin.is_terminal().then(|| stdin.lock());
+            let mut prompt = project::Prompt {
+                input: lock.as_mut().map(|l| l as &mut dyn std::io::BufRead),
+            };
+            return platform::run(command, &options, &dir, &mut prompt, out).await;
+        }
         Command::Switch => {
             let stdin = std::io::stdin();
             if options.tenant.is_none() && !stdin.is_terminal() {

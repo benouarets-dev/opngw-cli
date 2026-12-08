@@ -104,6 +104,25 @@ create them in the platform console. `opngw org delete` is for an owner of the o
 `--cascade` it stops while the organization still has resources; without a terminal it needs
 `--yes`. A cascade that stops midway continues when run again.
 
+### As platform admin
+
+```sh
+opngw login --platform --server https://platform.example.com   # type the code there, approve in the app
+opngw whoami --platform
+opngw platform tenant delete acme/staging --at +2d             # or RFC 3339; suspended until then
+opngw platform tenant delete acme/staging --at +2d --no-suspend
+opngw platform tenant delete acme/staging --cancel
+opngw platform tenant delete acme/staging --now                # type the name, approve the number in the app
+opngw platform deletions                                       # --json
+opngw logout --platform
+```
+
+The platform login is kept apart from the tenant login (`platform` in `config.json`) and ends
+after an hour without use, eight hours at most; there is no refresh. Approving it at the platform
+console's `/device` page needs the opngw app connected to your account. Platform commands never
+use `OPNGW_TOKEN`: management tokens have no platform access. `--now` waits while you approve the
+number in the app; `--yes` replaces only the question and needs `--confirm-name <tenant name>`.
+
 `opngw --help` and `opngw <command> --help` list every command and option. The guide is
 [docs/guides/cli.md](https://github.com/benouarets-dev/opngw/blob/main/docs/guides/cli.md) of
 opngw; the background is ADR-0089.

@@ -48,6 +48,26 @@ impl Client {
     ///
     /// Fails on an invalid URL or CA file.
     pub fn new(url: &str, token: &str, ca_file: Option<&str>) -> Result<Self, Error> {
+        if !token.starts_with("opngw_pat_") && !token.starts_with("opngw_rt_") {
+            return Err(Error::Usage(
+                "OPNGW_TOKEN must be a management token (opngw_pat_…)".into(),
+            ));
+        }
+        Self::with_token(url, token, ca_file)
+    }
+
+    /// A client of the platform surface with the login of `opngw login --platform`
+    /// (`opngw_pt_…`, opngw ADR-0089 addendum).
+    pub(crate) fn platform(url: &str, token: &str, ca_file: Option<&str>) -> Result<Self, Error> {
+        if !token.starts_with("opngw_pt_") {
+            return Err(Error::Usage(
+                "the platform login is damaged: run `opngw login --platform` again".into(),
+            ));
+        }
+        Self::with_token(url, token, ca_file)
+    }
+
+    fn with_token(url: &str, token: &str, ca_file: Option<&str>) -> Result<Self, Error> {
         let base = url.trim_end_matches('/').to_owned();
         let uri: Uri = base
             .parse()
@@ -56,11 +76,6 @@ impl Client {
             return Err(Error::Usage(format!(
                 "the URL must start with https:// (or http://): {url:?}"
             )));
-        }
-        if !token.starts_with("opngw_pat_") && !token.starts_with("opngw_rt_") {
-            return Err(Error::Usage(
-                "OPNGW_TOKEN must be a management token (opngw_pat_…)".into(),
-            ));
         }
         Ok(Self {
             base,
