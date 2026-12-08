@@ -128,6 +128,10 @@ pub(crate) enum Command {
     /// Manual branches of an application's database, without a preview.
     #[command(subcommand)]
     Branch(BranchCommand),
+    /// Change streams of an application environment (opngw ADR-0128): realtime changes
+    /// pushed to browsers (ADR-0170) and a debugging listener.
+    #[command(subcommand)]
+    Changes(crate::db_changes::Command),
     /// The regions of the database nodes (for `replication --regions`).
     Regions {
         #[arg(long)]
@@ -260,6 +264,10 @@ pub(crate) async fn run(
         Command::Policy(command) => crate::db_schema::policy(client, tenant, command, out).await,
         Command::Branch(command) => crate::db_schema::branch(client, tenant, command, out).await,
         Command::Regions { json } => crate::db_schema::regions(client, tenant, json, out).await,
+        // An application's environment: dispatched with the project commands.
+        Command::Changes(_) => Err(Error::Usage(
+            "`opngw db changes` acts on an application (--app or the link)".into(),
+        )),
         Command::Ls { postgres, json } => {
             let (path, key) = if postgres {
                 (format!("/tenants/{tenant}/postgres?limit=200"), "instances")

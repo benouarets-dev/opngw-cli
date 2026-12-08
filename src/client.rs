@@ -84,6 +84,12 @@ impl Client {
         })
     }
 
+    /// The HTTP client with the installation's TLS settings, for requests without the
+    /// management credentials (the WebSocket of realtime changes).
+    pub(crate) fn http(&self) -> &HttpClient<HttpsConnector<HttpConnector>, Full<Bytes>> {
+        &self.http
+    }
+
     /// The server's address.
     #[must_use]
     pub fn base(&self) -> &str {

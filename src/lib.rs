@@ -22,6 +22,9 @@
 //! opngw grants ls                                # management access waiting for approval
 //! opngw grants approve ABCD-EFGH                 # the waiting deployment starts
 //! opngw org delete acme --cascade                # asks to type the slug; --yes in scripts
+//! opngw db changes realtime show -e production   # realtime changes: public key, limits, counts
+//! opngw db changes realtime key rotate           # asks first; also tokens revoke, apply
+//! opngw db changes listen app --table todos      # events as JSON lines (ADR-0170 debugging)
 //! opngw login --platform --server https://platform.example.com   # platform admin, app-confirmed
 //! opngw platform tenant delete acme/staging --at +2d             # suspended until then
 //! opngw platform tenant delete acme/staging --cancel
@@ -59,6 +62,7 @@ mod command_tests;
 mod connect;
 pub mod credential_helper;
 mod db;
+mod db_changes;
 mod db_schema;
 mod deploy;
 mod deployments;
@@ -80,6 +84,7 @@ mod registry;
 mod storage;
 #[cfg(test)]
 mod testing;
+mod websocket;
 pub mod wrangler;
 
 /// Version of the command line tool; released on its own (benouarets-dev/opngw-cli).
@@ -128,6 +133,9 @@ pub enum Error {
     /// opngw ADR-0138): the server's message and the approvals.
     #[error("{0}")]
     Approval(String, Vec<client::Approval>),
+    /// A realtime connection was refused or ended by the server (`opngw db changes listen`).
+    #[error("{0}")]
+    Realtime(String),
 }
 
 #[derive(Debug, Parser)]
@@ -325,7 +333,7 @@ enum Command {
     Storage(StorageCommand),
     /// Databases: SQLite read replicas by region, advisors and PostgreSQL query logs (opngw
     /// ADR-0125), the structure and table editor (indexes, foreign keys, row level security,
-    /// policies; ADR-0126) and manual branches (ADR-0120).
+    /// policies; ADR-0126), manual branches (ADR-0120) and realtime changes (ADR-0170).
     #[command(subcommand, visible_alias = "database")]
     Db(db::Command),
     /// Email Service: domain onboarding (opngw ADR-0133), sending domains and messages, like
@@ -813,6 +821,7 @@ where
         | Command::Logs { .. }
         | Command::Environments { .. }
         | Command::Deployments(_)
+        | Command::Db(db::Command::Changes(_))
         | Command::Env(_)) => {
             // Locked only on a terminal: `env add` reads a piped value from standard input.
             let stdin = std::io::stdin();
@@ -981,6 +990,10 @@ async fn run_project(
                 input: lock.as_mut().map(|l| l as &mut dyn std::io::BufRead),
             };
             deployments::run(&target, command, &mut prompt, out).await
+        }
+        Command::Db(db::Command::Changes(command)) => {
+            let target = project::target(options, dir, cwd, command.scope().app.as_deref()).await?;
+            db_changes::run(&target, command, prompt, out, &mut std::io::stderr()).await
         }
         Command::Env(command) => {
             let scope = match &command {

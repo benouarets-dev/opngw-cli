@@ -77,6 +77,11 @@ opngw deployments show <id>                         # builds, containers and the
 opngw deployments dns-sync <id>                     # publish a live deployment's hosts in DNS again
 opngw grants ls                                     # management access waiting for approval
 opngw grants approve ABCD-EFGH                      # the waiting deployment starts
+opngw db changes realtime show -e production        # public key, limits, URL, connections per database
+opngw db changes realtime connections               # open WebSocket connections; kick <id> closes one
+opngw db changes realtime key rotate                # asks first; open connections close (also: tokens revoke, apply)
+opngw db changes realtime tokens create --claims '{"sub":"u1"}' --ttl 300   # prints the token once
+opngw db changes listen app --table todos --filter 'owner_id=eq.u1'          # events as JSON lines; Ctrl-C ends
 
 cd my-worker                                        # wrangler.jsonc, no opngw.yaml
 opngw translate                                     # field-by-field mapping + the opngw.yaml it deploys with; writes nothing
@@ -97,6 +102,13 @@ opngw org create "Acme GmbH"                        # slug acme-gmbh; --slug, --
 opngw org delete acme                               # lists what is left; type the slug to confirm
 opngw org delete acme --cascade                     # removes applications, databases, buckets … too
 ```
+
+`opngw db changes listen` subscribes to realtime database changes (opngw ADR-0170) like a browser
+and prints every event the server checked for the token as one JSON line (notices go to standard
+error); it ends with an error when the server closes the connection (an operator's kick, a rotated
+key, a slow consumer). Without `--access-token` an operator gets a ten-minute changes token issued
+through the API (claims from `--claims`, default `{}`), renewed while it listens; `--anon` sends
+none.
 
 `opngw org create` works where the installation lets people create organizations
 (`[organizations] self_service`, opngw ADR-0165); you become the owner. Platform administrators

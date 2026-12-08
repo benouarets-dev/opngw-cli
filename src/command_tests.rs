@@ -2880,3 +2880,359 @@ async fn a_rollback_asks_first_and_current_sends_the_source() {
     assert_eq!(body, json!({ "source": "current" }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+const REALTIME: &str = "/tenants/t1/applications/a1/environments/production/realtime/changes";
+
+fn realtime_settings(public_key: &str) -> serde_json::Value {
+    json!({
+        "public_key": public_key,
+        "token_version": 3,
+        "created_at": "2026-12-08T09:00:00Z",
+        "rotated_at": null,
+        "url": "wss://api.example.com/realtime/v1",
+        "limits": {
+            "connections_per_environment": 500, "connections_per_tenant": 2000,
+            "channels_per_connection": 100, "bindings_per_channel": 20,
+            "joins_per_second": 10, "events_per_second": 100,
+            "token_ttl_max_seconds": 3600, "replay_events": 1000,
+        },
+    })
+}
+
+/// The fake API of `shop` with realtime changes on its database `app` in `production`.
+fn realtime_api() -> Fake {
+    Fake::start(|seen: &Seen| {
+        let ok = |body: serde_json::Value| (200, body.to_string());
+        let path = seen.path.as_str();
+        let below = path.strip_prefix(REALTIME);
+        match (seen.method.as_str(), path, below) {
+            ("GET", "/me", _) => (200, me()),
+            ("GET", "/tenants/t1/applications?q=shop&limit=200", _) => {
+                ok(json!({ "applications": [{ "id": "a1", "name": "shop" }], "total": 1 }))
+            }
+            ("GET", "/tenants/t1/applications/a1", _) => (200, application("version: 1\nname: shop\n")),
+            ("GET", "/tenants/t1/applications/a1/environments/production/changes", _) => ok(json!({
+                "streams": [
+                    {
+                        "resource": "app", "engine": "postgres", "tables": ["todos"],
+                        "status": "active", "webhooks": [],
+                        "realtime": {
+                            "tables": ["todos"], "deletes": { "todos": "none" }, "anon": false,
+                            "rules": {}, "status": "active", "error": null, "head": "c9",
+                            "connections": 2, "subscriptions": 3,
+                        },
+                    },
+                    { "resource": "jobs", "engine": "sqlite", "tables": [], "status": "active",
+                      "webhooks": [], "realtime": null },
+                ],
+            })),
+            ("GET", _, Some("")) => ok(realtime_settings("rtpk_old")),
+            ("POST", _, Some("/key")) => ok(realtime_settings("rtpk_new")),
+            ("POST", _, Some("/tokens")) => (
+                201,
+                json!({
+                    "token": "rtct_fake", "expires_at": "2026-12-08T10:10:00Z",
+                    "public_key": "rtpk_old",
+                })
+                .to_string(),
+            ),
+            ("POST", _, Some("/tokens/revoke")) => ok(json!({ "token_version": 4 })),
+            ("POST", _, Some("/apply")) => (
+                202,
+                json!({
+                    "resources": ["app"], "deployment": "d7", "restart": "short",
+                    "message": "app restarts briefly with realtime changes on",
+                })
+                .to_string(),
+            ),
+            ("GET", _, Some("/connections?limit=1")) => ok(json!({
+                "connections": [{
+                    "id": "c1", "subject": "u1", "connected_at": "2026-12-08T09:30:00Z",
+                    "channels": 1, "subscriptions": 1, "resources": ["app"], "dropped": 0,
+                }],
+                "cursor": "YzE",
+            })),
+            ("GET", _, Some("/connections?limit=1&cursor=YzE")) => ok(json!({
+                "connections": [{
+                    "id": "c2", "subject": null, "connected_at": "2026-12-08T09:31:00Z",
+                    "channels": 2, "subscriptions": 2, "resources": [], "dropped": 7,
+                }],
+                "cursor": null,
+            })),
+            ("DELETE", _, Some("/connections/c1")) => (204, String::new()),
+            _ => (
+                404,
+                json!({ "error": "not_found", "message": format!("unexpected {} {}", seen.method, seen.path) })
+                    .to_string(),
+            ),
+        }
+    })
+}
+
+#[tokio::test]
+async fn realtime_show_prints_key_limits_and_databases() {
+    let fake = realtime_api();
+    let dir = temp("realtime-show");
+    let config = logged_in(&dir, &fake.url);
+    let args = [
+        "db",
+        "changes",
+        "realtime",
+        "show",
+        "--app",
+        "shop",
+        "-e",
+        "production",
+    ];
+    let (result, text) = opngw(&config, &dir, &args).await;
+    result.unwrap();
+    assert!(
+        text.starts_with("Realtime changes of shop (production)\n"),
+        "{text}"
+    );
+    assert!(text.contains("Public key     rtpk_old\n"), "{text}");
+    assert!(
+        text.contains("URL            wss://api.example.com/realtime/v1\n"),
+        "{text}"
+    );
+    assert!(text.contains("Token version  3\n"), "{text}");
+    assert!(
+        text.contains("at most 500 per environment, 2000 per tenant"),
+        "{text}"
+    );
+    assert!(
+        text.contains("app       postgres  active  2            3              todos\n"),
+        "{text}"
+    );
+    // Databases without realtime are left out.
+    assert!(!text.contains("jobs"), "{text}");
+    let mut args = args.to_vec();
+    args.push("--json");
+    let (result, text) = opngw(&config, &dir, &args).await;
+    result.unwrap();
+    let shown: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(shown["settings"]["public_key"], "rtpk_old");
+    assert_eq!(shown["streams"][0]["resource"], "app");
+    assert_eq!(shown["streams"][0]["realtime"]["subscriptions"], 3);
+    assert_eq!(shown["streams"].as_array().unwrap().len(), 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn realtime_key_rotate_revoke_and_apply_ask_first() {
+    let fake = realtime_api();
+    let dir = temp("realtime-confirm");
+    let config = logged_in(&dir, &fake.url);
+    for (args, said) in [
+        (
+            &["key", "rotate"][..],
+            "Open connections with the old key are closed",
+        ),
+        (
+            &["tokens", "revoke"][..],
+            "Connections using one are closed",
+        ),
+        (&["revoke"][..], "Connections using one are closed"),
+        (&["apply"][..], "(short restart)"),
+    ] {
+        let mut line = vec!["db", "changes", "realtime"];
+        line.extend_from_slice(args);
+        line.extend_from_slice(&["--app", "shop", "-e", "production"]);
+        let (result, _) = opngw(&config, &dir, &line).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains(said), "{message}");
+        assert!(message.contains("pass --yes"), "{message}");
+    }
+    assert!(
+        !fake.requests().iter().any(|r| r.starts_with("POST")),
+        "{:?}",
+        fake.requests()
+    );
+    let yes = |args: &[&'static str]| {
+        let mut line = vec!["db", "changes", "realtime"];
+        line.extend_from_slice(args);
+        line.extend_from_slice(&["--app", "shop", "-e", "production", "--yes"]);
+        line
+    };
+    let (result, text) = opngw(&config, &dir, &yes(&["key", "rotate"])).await;
+    result.unwrap();
+    assert!(
+        text.starts_with("New public key of shop (production): rtpk_new\n"),
+        "{text}"
+    );
+    let (result, text) = opngw(&config, &dir, &yes(&["tokens", "revoke"])).await;
+    result.unwrap();
+    assert_eq!(
+        text,
+        "Changes tokens of shop (production) revoked: token version 4.\n"
+    );
+    let (result, text) = opngw(&config, &dir, &yes(&["apply"])).await;
+    result.unwrap();
+    assert_eq!(
+        text,
+        "app restarts briefly with realtime changes on\nRestarting: app\nDeployment d7 \
+         (`opngw deployments show d7`).\n"
+    );
+    let mut json_line = yes(&["apply"]);
+    json_line.push("--json");
+    let (result, text) = opngw(&config, &dir, &json_line).await;
+    result.unwrap();
+    let applied: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(applied["restart"], "short");
+    for path in ["/key", "/tokens/revoke", "/apply"] {
+        assert!(
+            fake.requests().contains(&format!("POST {REALTIME}{path}")),
+            "{:?}",
+            fake.requests()
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn realtime_tokens_create_sends_claims_and_ttl() {
+    let fake = realtime_api();
+    let dir = temp("realtime-token");
+    let config = logged_in(&dir, &fake.url);
+    let base = [
+        "db",
+        "changes",
+        "realtime",
+        "tokens",
+        "create",
+        "--app",
+        "shop",
+        "-e",
+        "production",
+        "--claims",
+        r#"{"sub":"u1","role":"authenticated"}"#,
+    ];
+    let mut args = base.to_vec();
+    args.extend_from_slice(&["--ttl", "120"]);
+    let (result, text) = opngw(&config, &dir, &args).await;
+    result.unwrap();
+    // Only the token on standard output, for a pipe.
+    assert_eq!(text, "rtct_fake\n");
+    let body: serde_json::Value =
+        serde_json::from_str(&fake.body(&format!("POST {REALTIME}/tokens")).unwrap()).unwrap();
+    assert_eq!(
+        body,
+        json!({ "claims": { "sub": "u1", "role": "authenticated" }, "ttl": 120 })
+    );
+    let mut args = base.to_vec();
+    args.push("--json");
+    let (result, text) = opngw(&config, &dir, &args).await;
+    result.unwrap();
+    let issued: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(issued["expires_at"], "2026-12-08T10:10:00Z");
+    // Claims that are not an object and a TTL out of range never reach the API.
+    let before = fake.requests().len();
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &[
+            "db",
+            "changes",
+            "realtime",
+            "tokens",
+            "create",
+            "--app",
+            "shop",
+            "-e",
+            "production",
+            "--claims",
+            "u1",
+        ],
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Usage(_))));
+    let mut args = base.to_vec();
+    args.extend_from_slice(&["--ttl", "5"]);
+    let (result, _) = opngw(&config, &dir, &args).await;
+    assert!(matches!(result, Err(Error::Args(_))));
+    assert!(
+        !fake.requests()[before..]
+            .iter()
+            .any(|r| r.starts_with("POST")),
+        "{:?}",
+        fake.requests()
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn realtime_connections_page_and_kick() {
+    let fake = realtime_api();
+    let dir = temp("realtime-connections");
+    let config = logged_in(&dir, &fake.url);
+    let args = [
+        "db",
+        "changes",
+        "realtime",
+        "connections",
+        "--app",
+        "shop",
+        "-e",
+        "production",
+        "--limit",
+        "1",
+    ];
+    let (result, text) = opngw(&config, &dir, &args).await;
+    result.unwrap();
+    assert_eq!(
+        text,
+        "ID  SUBJECT  CONNECTED             CHANNELS  SUBSCRIPTIONS  DROPPED  DATABASES\n\
+         c1  u1       2026-12-08T09:30:00Z  1         1              0        app\n\
+         More: --cursor YzE\n"
+    );
+    let mut next = args.to_vec();
+    next.extend_from_slice(&["--cursor", "YzE", "--json"]);
+    let (result, text) = opngw(&config, &dir, &next).await;
+    result.unwrap();
+    let page: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(page["connections"][0]["id"], "c2");
+    assert!(page["cursor"].is_null());
+    let (result, text) = opngw(
+        &config,
+        &dir,
+        &[
+            "db",
+            "changes",
+            "realtime",
+            "kick",
+            "c1",
+            "--app",
+            "shop",
+            "-e",
+            "production",
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        text.starts_with("Closed connection c1 of shop (production)."),
+        "{text}"
+    );
+    let (result, _) = opngw(
+        &config,
+        &dir,
+        &[
+            "db",
+            "changes",
+            "realtime",
+            "kick",
+            "c9",
+            "--app",
+            "shop",
+            "-e",
+            "production",
+        ],
+    )
+    .await;
+    let message = result.unwrap_err().to_string();
+    assert_eq!(
+        message,
+        "shop (production) has no open connection c9 on this control plane"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
